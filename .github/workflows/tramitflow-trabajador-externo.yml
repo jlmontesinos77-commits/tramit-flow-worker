@@ -55,8 +55,13 @@ jobs:
       # Con 5 x 4 = 20 por hora era el cuello de botella de todo lo municipal:
       # se sube a 15 x 8 = hasta 120 por hora, con 1 min entre tandas.
       MAX_TEXTOS: ${{ startsWith(matrix.carril, 'textos') && '15' || '0' }}
-      MAX_RONDAS: ${{ startsWith(matrix.carril, 'textos') && '8' || '4' }}
-      PAUSA_RONDA_S: ${{ startsWith(matrix.carril, 'textos') && '60' || '120' }}
+      # 08/12 (Jose, auditoria de Normas): entran en la cola de pdfs unos 5.500
+      # escaneados que pasaron por el OCR antiguo y tienen el texto en la base
+      # pero el PDF sin capa (vista pf_documento_para_externo). Con 4 x 4 = 16 por
+      # hora serian dos semanas: el carril de pdfs encadena tandas hasta agotar su
+      # presupuesto de minutos (un solo carril: la toma de pdfs no es atomica).
+      MAX_RONDAS: ${{ startsWith(matrix.carril, 'textos') && '8' || (matrix.carril == 'pdfs' && '40' || '4') }}
+      PAUSA_RONDA_S: ${{ startsWith(matrix.carril, 'textos') && '60' || (matrix.carril == 'pdfs' && '15' || '120') }}
       MAX_FICHAS: ${{ matrix.carril == 'textos' && '40' || '0' }}
       MAX_PDFS: ${{ matrix.carril == 'pdfs' && '4' || '0' }}
       MAX_VISTAS: ${{ matrix.carril == 'vistas' && '20' || '0' }}
