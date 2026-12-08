@@ -39,7 +39,7 @@ jobs:
         # La cola ya impide mas de 2 descargas a la vez contra la misma web, y
         # dos carriles nunca cogen el mismo documento (la toma solo marca lo que
         # sigue pendiente). Las fichas de sede, solo en el carril «textos».
-        carril: [textos, textos-2, textos-3, textos-4, textos-5, pdfs, vistas, registros, hojas, estructura, completar]
+        carril: [textos, textos-2, textos-3, textos-4, textos-5, pdfs, vistas, registros, hojas, estructura, completar, indice]
     concurrency:
       group: tramitflow-trabajador-externo-${{ matrix.carril }}
       cancel-in-progress: false
@@ -78,6 +78,9 @@ jobs:
       MAX_PAGINADO: ${{ matrix.carril == 'estructura' && '3' || '0' }}
       MAX_BLOQUES: ${{ matrix.carril == 'estructura' && '2' || '0' }}
       ESTRUCTURA_MIN: '150'
+      # 08/12: indice de cada PDF calculado una vez (scripts/trabajador-externo/indice.ts)
+      MAX_INDICE: '20'
+      INDICE_MIN: '150'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,8 +89,24 @@ jobs:
       # Si no hay trabajo termina aqui, sin instalar nada.
       - name: Hay trabajo?
         id: contar
-        if: matrix.carril != 'estructura'
+        if: matrix.carril != 'estructura' && matrix.carril != 'indice'
         run: python3 scripts/trabajador-externo/externo.py contar
+
+      # Carril de indice: Deno (el mismo calculo que el visor).
+      - name: Instalar Deno (indice)
+        if: matrix.carril == 'indice'
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Hay trabajo? (indice)
+        id: contar_i
+        if: matrix.carril == 'indice'
+        run: deno run -A scripts/trabajador-externo/indice.ts contar
+
+      - name: Trabajar (indice)
+        if: matrix.carril == 'indice' && steps.contar_i.outputs.hay == 'true'
+        run: deno run -A scripts/trabajador-externo/indice.ts trabajar
 
       # Carril de estructura: Deno (el mismo calculo que las edge functions).
       - name: Instalar Deno (estructura)
