@@ -59,6 +59,11 @@ PUERTA_HOJAS = os.environ.get(
     "TRAMITFLOW_PUERTA_HOJAS",
     "https://iqskiegwxucfuimnnoiu.supabase.co/functions/v1/pf-trabajador-hojas",
 )
+# 08/12: webs municipales que no responden al servidor de Supabase.
+PUERTA_WEBS = os.environ.get(
+    "TRAMITFLOW_PUERTA_WEBS",
+    "https://iqskiegwxucfuimnnoiu.supabase.co/functions/v1/pf-web-externa",
+)
 CLAVE = os.environ.get("TRABAJADOR_CLAVE", "")
 UA_TOKEN = "TramitFlow"
 UA = "Mozilla/5.0 (compatible; TramitFlow-externo/1.0; +https://kolven.es)"
@@ -1940,6 +1945,122 @@ def archivar_aportes():
             pass
 
 
+# --------------------------------------------------------------------------
+# 08/12: WEBS MUNICIPALES QUE NO RESPONDEN AL SERVIDOR. El rastreo corre en
+# Supabase y hay ayuntamientos que no le contestan (o solo le dan la portada):
+# el municipio se quedaba en «web inaccesible» esperando a que alguien aportara
+# la direccion a mano. Aqui se lee la web desde fuera: portada y las paginas
+# que huelen a normativa, urbanismo, sede o tramites, y se devuelven los
+# documentos que enlazan. Entran como hallazgos del rastreo y siguen el camino
+# de siempre (clasificar, ingerir). Se respeta robots.txt.
+# --------------------------------------------------------------------------
+WEBS_MIN = int(os.environ.get("WEBS_MIN", "25"))          # minutos por pasada
+WEB_PAGINAS = int(os.environ.get("WEB_PAGINAS", "40"))    # paginas por municipio
+WEB_SEGUNDOS = int(os.environ.get("WEB_SEGUNDOS", "240")) # tope por municipio
+RX_WEB_DOC = re.compile(r"\.(pdf|docx?|odt|rtf)(\?|#|$)", re.I)
+RX_WEB_NO = re.compile(r"\.(jpe?g|png|gif|svg|webp|ico|css|js|mp[34]|avi|zip|rar|xml|ics)(\?|#|$)|^(mailto|tel|javascript):", re.I)
+RX_WEB_INTERES = re.compile(
+    r"urban|norma|ordenan|planeam|plan.?general|pgou|pgom|poum|nn\.?ss|subsidiari|reglament|transparen|"
+    r"sede|seu.?electr|tramit|tr[aà]mit|impres|modelo|formulari|instanci|licenci|obras|descarga|document|"
+    r"hirigintz|ordenantz|araudi|urbanism|normativ", re.I)
+_RX_TITULO = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+
+
+def _dominio_base(host: str) -> str:
+    trozos = (host or "").lower().split(".")
+    return ".".join(trozos[-2:]) if len(trozos) >= 2 else (host or "").lower()
+
+
+def leer_web(urls: list[str]) -> tuple[list[dict], str]:
+    """Recorre la web de un ayuntamiento desde sus paginas de entrada.
+    Devuelve (paginas leidas con sus enlaces a documentos, ultimo error)."""
+    dominios = {_dominio_base(urllib.parse.urlsplit(u).hostname or "") for u in urls}
+    dominios.discard("")
+    cola: list[tuple[int, int, str]] = [(0, 0, u) for u in urls]   # (interes, profundidad, url)
+    vistas: set[str] = set()
+    paginas: list[dict] = []
+    error = ""
+    hasta = time.time() + WEB_SEGUNDOS
+    while cola and len(paginas) < WEB_PAGINAS and time.time() < hasta:
+        cola.sort(key=lambda x: (x[0], x[1]))
+        _, prof, url = cola.pop(0)
+        clave = url.split("#")[0].rstrip("/")
+        if clave in vistas:
+            continue
+        vistas.add(clave)
+        try:
+            datos, cab, _ = _bajar_crudo(url, maximo=4 * 1024 * 1024)
+        except Exception as e:
+            error = f"{type(e).__name__}: {str(e)[:200]}"
+            continue
+        if es_pdf(datos):
+            continue
+        texto = _decodificar(datos, cab)
+        m = _RX_TITULO.search(texto)
+        titulo = re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()[:200] if m else ""
+        try:
+            _, enlaces = html_a_texto(texto)
+        except Exception as e:
+            error = f"{type(e).__name__}: {str(e)[:200]}"
+            continue
+        docs: dict[str, str] = {}
+        for href, txt in enlaces:
+            if not href or RX_WEB_NO.search(href.strip()):
+                continue
+            dest = _absoluta(url, href).split("#")[0]
+            if not dest.lower().startswith(("http://", "https://")):
+                continue
+            if RX_WEB_DOC.search(dest):
+                docs.setdefault(dest, (txt or "")[:300])
+                continue
+            if prof >= 3 or _dominio_base(urllib.parse.urlsplit(dest).hostname or "") not in dominios:
+                continue
+            if dest.rstrip("/") in vistas:
+                continue
+            interes = 0 if RX_WEB_INTERES.search(dest + " " + (txt or "")) else 1
+            if interes == 1 and prof >= 1:
+                continue      # lo que no huele a normativa solo se sigue desde la portada
+            cola.append((interes, prof + 1, dest))
+        paginas.append({"url": url, "titulo": titulo,
+                        "enlaces": [{"url": u, "nombre": n} for u, n in list(docs.items())[:400]]})
+    return paginas, error
+
+
+def hacer_webs():
+    local = os.environ.get("REGISTROS_LOCAL") == "1"
+    try:
+        r = puerta({"modo": "tomar", "limite": int(os.environ.get("MAX_WEBS", "6")), "local": local},
+                   destino=PUERTA_WEBS)
+    except (PuertaNoDisponible, RuntimeError) as e:
+        print(f"::warning::la puerta de webs no responde ({str(e)[:200]})")
+        return
+    webs = r.get("webs") or []
+    log(f"webs: {len(webs)} municipios")
+    hasta = time.time() + WEBS_MIN * 60
+    for w in webs:
+        ine, urls = w.get("municipio_ine"), [u for u in (w.get("urls") or []) if u]
+        cuerpo = {"modo": "guardar", "municipio_ine": ine, "paginas": [], "local": local}
+        if time.time() > hasta:
+            cuerpo["error"] = "sin tiempo en esta pasada"
+        elif not urls:
+            cuerpo["error"] = "no hay ninguna direccion guardada para este municipio"
+        else:
+            try:
+                paginas, error = leer_web(urls)
+                cuerpo["paginas"] = paginas
+                if error and not paginas:
+                    cuerpo["error"] = error
+                log(f"   web {ine} {w.get('nombre')}: {len(paginas)} paginas, "
+                    f"{sum(len(p['enlaces']) for p in paginas)} documentos {error[:120]}")
+            except Exception as e:
+                cuerpo["error"] = f"{type(e).__name__}: {str(e)[:250]}"
+        try:
+            res = puerta(cuerpo, destino=PUERTA_WEBS)
+            log("   ->", json.dumps(res, ensure_ascii=False)[:200])
+        except (PuertaNoDisponible, RuntimeError) as e:
+            log("   no se ha podido devolver:", str(e)[:200])
+
+
 def hacer_registros():
     # 25/10: en el ordenador de Jose, primero las copias (lo que mas espera) y
     # las paginas aportadas; despues los registros autonomicos.
@@ -1953,6 +2074,7 @@ def hacer_registros():
                     "local": os.environ.get("REGISTROS_LOCAL") == "1"})
     except PuertaNoDisponible as e:
         print(f"::warning::la puerta no responde ({str(e)[:200]})")
+        hacer_webs()
         return
     turnos = r.get("turnos") or []
     log(f"registros: {len(turnos)} municipios")
@@ -1982,6 +2104,7 @@ def hacer_registros():
             log("   no se ha podido devolver:", str(e)[:200])
         if i < len(turnos) - 1:
             time.sleep(PAUSA_MUNICIPIO)
+    hacer_webs()
 
 
 # --------------------------------------------------------------------------
@@ -2225,6 +2348,12 @@ def contar():
             rh = {}
         log("contar hojas:", rh)
         r["hojas"] = (MAX_HOJAS_DOCS > 0 and rh.get("hojas")) or (MAX_RECOMPRIMIR > 0 and rh.get("recomprimir"))
+    if quiere_registros and not r.get("registros"):
+        # 08/12: el carril de registros lee tambien las webs que no responden al servidor
+        try:
+            r["registros"] = puerta({"modo": "contar"}, destino=PUERTA_WEBS).get("webs") or 0
+        except Exception as e:
+            print(f"::warning::la puerta de webs no responde ({str(e)[:200]})")
     # Las fichas de sede (HTML ligero) van con el carril de textos.
     hay = bool((quiere_textos and (r.get("textos") or r.get("fichas_html")))
                or (quiere_pdfs and r.get("pdfs"))
