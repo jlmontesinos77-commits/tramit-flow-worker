@@ -64,6 +64,11 @@ PUERTA_WEBS = os.environ.get(
     "TRAMITFLOW_PUERTA_WEBS",
     "https://iqskiegwxucfuimnnoiu.supabase.co/functions/v1/pf-web-externa",
 )
+# 08/12: completar el articulado de los escaneados sin borrar nada.
+PUERTA_COMPLETAR = os.environ.get(
+    "TRAMITFLOW_PUERTA_COMPLETAR",
+    "https://iqskiegwxucfuimnnoiu.supabase.co/functions/v1/pf-articulos-completar",
+)
 CLAVE = os.environ.get("TRABAJADOR_CLAVE", "")
 UA_TOKEN = "TramitFlow"
 UA = "Mozilla/5.0 (compatible; TramitFlow-externo/1.0; +https://kolven.es)"
@@ -2326,6 +2331,76 @@ def hacer_hojas() -> None:
         hacer_recompresion(hasta)
 
 
+# --------------------------------------------------------------------------
+# 08/12: CARRIL «COMPLETAR». Las normas escaneadas que pasaron por el OCR
+# antiguo tienen el articulado a medias. Su copia en Storage ya tiene capa de
+# texto buena (carril de pdfs): aqui se baja, se saca el texto, se trocea con
+# EL MISMO troceador de las edge functions (trocear.ts, con Deno) y se
+# devuelven los trozos. La base solo inserta los articulos que faltan: lo que
+# ya esta conserva su id, su texto y sus condiciones. Nunca se borra nada.
+# --------------------------------------------------------------------------
+COMPLETAR_MIN = int(os.environ.get("COMPLETAR_MIN", "120"))
+MAX_COMPLETAR = int(os.environ.get("MAX_COMPLETAR", "0"))
+
+
+def _trocear(texto: str, d: str) -> dict:
+    ruta = os.path.join(d, "texto.txt")
+    with open(ruta, "w", encoding="utf-8") as fh:
+        fh.write(texto)
+    aqui = os.path.dirname(os.path.abspath(__file__))
+    r = subprocess.run(["deno", "run", "-A", os.path.join(aqui, "trocear.ts"), ruta, "4"],
+                       capture_output=True, timeout=600)
+    if r.returncode != 0:
+        raise RuntimeError("troceo: " + r.stderr.decode(errors="replace")[-300:])
+    return json.loads(r.stdout.decode("utf-8"))
+
+
+def completar_uno(doc: dict) -> dict:
+    datos, _, _ = bajar_documento(doc["descarga"], robots=False)   # nuestra copia en Storage
+    if not es_pdf(datos):
+        raise RuntimeError("la copia no es un PDF")
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "in.pdf")
+        with open(f, "wb") as fh:
+            fh.write(datos)
+        t, modo = pdftotext(f)
+        t = t.replace("\x00", "")
+        if texto_util(t) < 500:
+            raise RuntimeError(f"la copia no tiene texto ({texto_util(t)} chars)")
+        if "\f" in t:
+            t = "\n".join(f"<<<PAGINA {i + 1}>>>\n{pag}" for i, pag in enumerate(t.split("\f")))
+        r = _trocear(t, d)
+    return {"trozos": r.get("trozos") or [], "troceo": f"{r.get('modo')} ({modo})"}
+
+
+def hacer_completar():
+    hasta = time.time() + COMPLETAR_MIN * 60
+    hechos = 0
+    while time.time() < hasta and queda() > 10 * 60:
+        try:
+            r = puerta({"modo": "tomar", "limite": MAX_COMPLETAR}, destino=PUERTA_COMPLETAR)
+        except (PuertaNoDisponible, RuntimeError) as e:
+            print(f"::warning::la puerta de completar no responde ({str(e)[:200]})")
+            return
+        docs = r.get("documentos") or []
+        if not docs:
+            break
+        for doc in docs:
+            cuerpo = {"modo": "guardar", "documento_id": doc["documento_id"]}
+            try:
+                cuerpo.update(completar_uno(doc))
+            except Exception as e:
+                cuerpo["error"] = f"{type(e).__name__}: {str(e)[:250]}"
+            try:
+                res = puerta(cuerpo, timeout=300, destino=PUERTA_COMPLETAR)
+                log(f"completar {doc['documento_id']}: {len(cuerpo.get('trozos') or [])} trozos ->",
+                    json.dumps(res, ensure_ascii=False)[:200])
+            except (PuertaNoDisponible, RuntimeError) as e:
+                log("   no se ha podido devolver:", str(e)[:200])
+            hechos += 1
+    log(f"completar: {hechos} documentos")
+
+
 def contar():
     try:
         r = puerta({"modo": "contar"})
@@ -2333,6 +2408,19 @@ def contar():
         # sin respuesta no se arranca: la siguiente ejecucion lo vuelve a mirar
         print(f"::warning::la puerta no responde, se deja para la proxima ejecucion ({str(e)[:200]})")
         r = {"hay": False}
+    if MAX_COMPLETAR > 0:
+        # carril completar: solo mira su propia cola
+        try:
+            n = puerta({"modo": "contar"}, destino=PUERTA_COMPLETAR).get("documentos") or 0
+        except Exception as e:
+            print(f"::warning::la puerta de completar no responde ({str(e)[:200]})")
+            n = 0
+        log("contar completar:", n)
+        salida = os.environ.get("GITHUB_OUTPUT")
+        if salida:
+            with open(salida, "a") as fh:
+                fh.write(f"hay={'true' if n else 'false'}\n")
+        return
     log("contar:", r)
     # Cada carril (textos / pdfs) solo arranca si hay trabajo de lo suyo.
     quiere_textos = int(os.environ.get("MAX_TEXTOS", "10")) > 0
@@ -2369,6 +2457,10 @@ def contar():
 def trabajar():
     signal.signal(signal.SIGTERM, _cortar)
     signal.signal(signal.SIGINT, _cortar)
+    if MAX_COMPLETAR > 0:
+        socket.setdefaulttimeout(120)
+        hacer_completar()
+        return
     if MAX_HOJAS_DOCS > 0 or MAX_RECOMPRIMIR > 0:
         # carril de hojas: rasterizado y recompresion, sin las otras colas
         socket.setdefaulttimeout(120)
