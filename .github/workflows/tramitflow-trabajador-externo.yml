@@ -12,6 +12,7 @@ name: TramitFlow - trabajador externo
 #   - textos: normas y documentos municipales (descarga, lectura, OCR si hace falta)
 #   - pdfs:   copias con capa de texto de PDFs ya guardados y fichas de ambito
 #   - vistas: copia ligera (150 ppp) de cada plano, para verlo en pantalla
+#   - cajetin: titulo de cada plano, leido de su cajetin
 #   - estructura: paginado y bloques (tablas, figuras) de los PDF grandes, que
 #     en el edge de Supabase se mueren por tiempo o memoria (Deno, mismo calculo)
 # Si no hay trabajo, cada carril termina en segundos sin instalar nada. Si una
@@ -39,7 +40,7 @@ jobs:
         # La cola ya impide mas de 2 descargas a la vez contra la misma web, y
         # dos carriles nunca cogen el mismo documento (la toma solo marca lo que
         # sigue pendiente). Las fichas de sede, solo en el carril «textos».
-        carril: [textos, textos-2, textos-3, textos-4, textos-5, pdfs, vistas, registros, hojas, estructura, completar, indice]
+        carril: [textos, textos-2, textos-3, textos-4, textos-5, pdfs, vistas, registros, hojas, estructura, completar, indice, cajetin]
     concurrency:
       group: tramitflow-trabajador-externo-${{ matrix.carril }}
       cancel-in-progress: false
@@ -68,6 +69,8 @@ jobs:
       MAX_REGISTROS: ${{ matrix.carril == 'registros' && '10' || '0' }}
       # 08/12: completar el articulado de los escaneados sin borrar (trocear.ts con Deno)
       MAX_COMPLETAR: ${{ matrix.carril == 'completar' && '10' || '0' }}
+      # 09/12: titulo real de los planos, leido de su cajetin (pdftotext / tesseract)
+      MAX_CAJETIN: ${{ matrix.carril == 'cajetin' && '20' || '0' }}
       # 17/10: hojas de las normas en PDF (el PDF se baja una vez, no cada 24
       # paginas como en la edge function) y recompresion sin perdida de los PNG
       # ya guardados en el bucket.

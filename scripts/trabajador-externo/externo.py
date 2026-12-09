@@ -69,6 +69,11 @@ PUERTA_COMPLETAR = os.environ.get(
     "TRAMITFLOW_PUERTA_COMPLETAR",
     "https://iqskiegwxucfuimnnoiu.supabase.co/functions/v1/pf-articulos-completar",
 )
+# 09/12: titulo real de cada plano, leido de su cajetin.
+PUERTA_CAJETIN = os.environ.get(
+    "TRAMITFLOW_PUERTA_CAJETIN",
+    "https://iqskiegwxucfuimnnoiu.supabase.co/functions/v1/pf-plano-cajetin",
+)
 CLAVE = os.environ.get("TRABAJADOR_CLAVE", "")
 UA_TOKEN = "TramitFlow"
 UA = "Mozilla/5.0 (compatible; TramitFlow-externo/1.0; +https://kolven.es)"
@@ -2401,6 +2406,115 @@ def hacer_completar():
     log(f"completar: {hechos} documentos")
 
 
+# --------------------------------------------------------------------------
+# 09/12 (Jose: en el visor todos los planos de un documento se llamaban igual).
+# TITULO DEL PLANO, LEIDO DE SU CAJETIN. El enlace de la web muchas veces no
+# dice que plano es («PLANOS.pdf», «PO-08»): el titulo esta en el cajetin de la
+# hoja. Aqui se baja el plano (la copia ligera si la hay), se saca el texto de
+# la franja de abajo y de la franja derecha de la primera hoja (texto del PDF si
+# es vectorial; tesseract sobre el recorte si es imagen) y se devuelve. El
+# titulo lo decide la base (pf_plano_titulo_cajetin). Sin IA.
+# --------------------------------------------------------------------------
+CAJETIN_MIN = int(os.environ.get("CAJETIN_MIN", "120"))
+MAX_CAJETIN = int(os.environ.get("MAX_CAJETIN", "0"))
+CAJETIN_PPP = 150
+CAJETIN_MPX = 30          # tope de un recorte: mas es memoria de tesseract tirada
+CAJETIN_FRANJA = 0.28     # parte de la hoja que se mira por abajo y por la derecha
+
+
+def _cajetin_pagina(f: str) -> tuple[float, float, int]:
+    """Ancho y alto (pt, ya girada) de la primera hoja y numero de hojas."""
+    r = subprocess.run(["pdfinfo", "-f", "1", "-l", "1", f], capture_output=True, timeout=120)
+    t = r.stdout.decode(errors="replace")
+    m = re.search(r"Page\s+1 size:\s*([\d.]+) x ([\d.]+) pts", t)
+    if not m:
+        raise RuntimeError("pdfinfo no da el tamano de la hoja")
+    w, h = float(m.group(1)), float(m.group(2))
+    g = re.search(r"Page\s+1 rot:\s*(\d+)", t)
+    if g and int(g.group(1)) % 180 == 90:
+        w, h = h, w
+    n = re.search(r"Pages:\s*(\d+)", t)
+    return w, h, int(n.group(1)) if n else 1
+
+
+def _cajetin_texto(f: str, x: float, y: float, w: float, h: float) -> str:
+    r = subprocess.run(["pdftotext", "-enc", "UTF-8", "-f", "1", "-l", "1", "-r", "72", "-layout",
+                        "-x", str(int(x)), "-y", str(int(y)), "-W", str(int(w)), "-H", str(int(h)), f, "-"],
+                       capture_output=True, timeout=180)
+    return r.stdout.decode("utf-8", errors="replace").replace("\x00", "")
+
+
+def _cajetin_ocr(f: str, d: str, nombre: str, x: float, y: float, w: float, h: float) -> str:
+    ppp = CAJETIN_PPP
+    while (w * ppp / 72) * (h * ppp / 72) > CAJETIN_MPX * 1e6 and ppp > 60:
+        ppp -= 15
+    e = ppp / 72
+    base = os.path.join(d, nombre)
+    r = subprocess.run(["pdftoppm", "-f", "1", "-l", "1", "-r", str(ppp), "-gray", "-png", "-singlefile",
+                        "-x", str(int(x * e)), "-y", str(int(y * e)), "-W", str(int(w * e)), "-H", str(int(h * e)),
+                        f, base], capture_output=True, timeout=300)
+    if r.returncode != 0 or not os.path.exists(base + ".png"):
+        raise RuntimeError("pdftoppm: " + r.stderr.decode(errors="replace")[-200:])
+    r = subprocess.run(["tesseract", base + ".png", "stdout", "-l", "spa", "--psm", "11"],
+                       capture_output=True, timeout=420)
+    if r.returncode != 0:
+        raise RuntimeError("tesseract: " + r.stderr.decode(errors="replace")[-200:])
+    return r.stdout.decode("utf-8", errors="replace")
+
+
+def _letras(t: str) -> int:
+    return len(re.findall(r"[A-Za-zÁÉÍÓÚÜÑÇÀÈÒáéíóúüñçàèò]", t or ""))
+
+
+def cajetin_uno(p: dict) -> dict:
+    url = p["descarga"]
+    datos, _, _ = bajar_documento(url, robots="supabase.co/" not in url)
+    if not es_pdf(datos):
+        raise RuntimeError("no es un PDF")
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "plano.pdf")
+        with open(f, "wb") as fh:
+            fh.write(datos)
+        w, h, hojas = _cajetin_pagina(f)
+        fr = CAJETIN_FRANJA
+        franjas = [("abajo", 0, h * (1 - fr), w, h * fr), ("derecha", w * (1 - fr), 0, w * fr, h * (1 - fr))]
+        trozos = [_cajetin_texto(f, x, y, ww, hh) for _, x, y, ww, hh in franjas]
+        como = "texto"
+        if sum(_letras(t) for t in trozos) < 40:
+            como = "ocr"
+            trozos = [_cajetin_ocr(f, d, n, x, y, ww, hh) for n, x, y, ww, hh in franjas]
+    texto = "\n".join(t.strip()[:3000] for t in trozos if t and t.strip())
+    return {"texto": texto, "nota": f"paginas={hojas}; {como}; {int(w)}x{int(h)} pt; {_letras(texto)} letras"}
+
+
+def hacer_cajetines():
+    hasta = time.time() + CAJETIN_MIN * 60
+    hechos = 0
+    while time.time() < hasta and queda() > 10 * 60:
+        try:
+            r = puerta({"modo": "tomar", "limite": MAX_CAJETIN}, destino=PUERTA_CAJETIN)
+        except (PuertaNoDisponible, RuntimeError) as e:
+            print(f"::warning::la puerta de cajetines no responde ({str(e)[:200]})")
+            return
+        planos = r.get("planos") or []
+        if not planos:
+            break
+        for p in planos:
+            cuerpo = {"modo": "guardar", "plano_id": p["plano_id"]}
+            try:
+                cuerpo.update(cajetin_uno(p))
+            except Exception as e:
+                cuerpo["error"] = f"{type(e).__name__}: {str(e)[:250]}"
+            try:
+                res = puerta(cuerpo, timeout=120, destino=PUERTA_CAJETIN)
+                log(f"cajetin {p['plano_id']}: {cuerpo.get('nota') or cuerpo.get('error')} ->",
+                    json.dumps(res, ensure_ascii=False)[:200])
+            except (PuertaNoDisponible, RuntimeError) as e:
+                log("   no se ha podido devolver:", str(e)[:200])
+            hechos += 1
+    log(f"cajetines: {hechos} planos")
+
+
 def contar():
     try:
         r = puerta({"modo": "contar"})
@@ -2408,6 +2522,19 @@ def contar():
         # sin respuesta no se arranca: la siguiente ejecucion lo vuelve a mirar
         print(f"::warning::la puerta no responde, se deja para la proxima ejecucion ({str(e)[:200]})")
         r = {"hay": False}
+    if MAX_CAJETIN > 0:
+        # carril cajetin: solo mira su propia cola
+        try:
+            n = puerta({"modo": "contar"}, destino=PUERTA_CAJETIN).get("planos") or 0
+        except Exception as e:
+            print(f"::warning::la puerta de cajetines no responde ({str(e)[:200]})")
+            n = 0
+        log("contar cajetines:", n)
+        salida = os.environ.get("GITHUB_OUTPUT")
+        if salida:
+            with open(salida, "a") as fh:
+                fh.write(f"hay={'true' if n else 'false'}\n")
+        return
     if MAX_COMPLETAR > 0:
         # carril completar: solo mira su propia cola
         try:
@@ -2457,6 +2584,10 @@ def contar():
 def trabajar():
     signal.signal(signal.SIGTERM, _cortar)
     signal.signal(signal.SIGINT, _cortar)
+    if MAX_CAJETIN > 0:
+        socket.setdefaulttimeout(120)
+        hacer_cajetines()
+        return
     if MAX_COMPLETAR > 0:
         socket.setdefaulttimeout(120)
         hacer_completar()
