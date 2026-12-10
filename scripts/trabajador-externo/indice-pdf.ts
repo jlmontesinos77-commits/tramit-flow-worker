@@ -375,6 +375,32 @@ function apartadosCoherentes(aps: Candidato[]): Candidato[] {
   return aps.filter((a) => quedan.has(a));
 }
 
+// Los apartados de un documento van seguidos: «1, 2, 3…», quiza falta alguno. Una
+// cuenta «1, 7, 45, 77, 93» no son apartados: son numeros sueltos del texto (cotas,
+// escalas, paginas) que empiezan renglon, tipico de la capa de texto de un escaneado.
+// Se queda la cadena mas larga en la que el primer numero no salta mas de 3.
+function sinSaltos(aps: Candidato[]): Candidato[] {
+  const m = Math.min(aps.length, 1500);
+  if (m < 2) return aps;
+  const v = aps.slice(0, m).map((a) => numeros(a.referencia)[0]);
+  const largo = new Array(m).fill(1);
+  const previo = new Array(m).fill(-1);
+  let mejor = 0;
+  for (let i = 0; i < m; i++) {
+    for (let j = Math.max(0, i - 400); j < i; j++) {
+      const paso = v[i] - v[j];
+      // (volver a «1» es otro documento del mismo PDF: no es un salto)
+      if ((paso >= 0 && paso <= 3) || (v[i] <= 1 && v[j] > 1)) {
+        if (largo[j] + 1 > largo[i]) { largo[i] = largo[j] + 1; previo[i] = j; }
+      }
+    }
+    if (largo[i] > largo[mejor]) mejor = i;
+  }
+  const quedan = new Set<Candidato>();
+  for (let k = mejor; k >= 0; k = previo[k]) quedan.add(aps[k]);
+  return aps.filter((a, i) => i >= m || quedan.has(a));
+}
+
 // «TITULO III» suelto antes del «TITULO II» (una cita que empieza linea): los
 // titulos y libros tienen que ir creciendo; se quitan los que no.
 function romano(v: string): number | null {
@@ -674,12 +700,12 @@ function indiceDelTexto(porPagina: Linea[][], sinTexto: boolean): IndicePdf {
     // Lo que va antes del articulado (memoria, justificacion) entra por sus apartados
     // principales, para que esas paginas tambien tengan indice.
     const primera = Math.min(...[...buenos, ...estructura].map((c) => c.pagina));
-    const previos = apartadosCoherentes(deduplicarUltima(cands.filter((c) => c.tipo === "apartado" && c.pagina < primera))).filter((c) => c.nivel === 0 && mayusculas(c.titulo) >= 0.7 && /[A-ZÁÉÍÓÚÑ]{4}/.test(c.titulo));
+    const previos = sinSaltos(apartadosCoherentes(deduplicarUltima(cands.filter((c) => c.tipo === "apartado" && c.pagina < primera)))).filter((c) => c.nivel === 0 && mayusculas(c.titulo) >= 0.7 && /[A-ZÁÉÍÓÚÑ]{4}/.test(c.titulo));
     const todo = [...previos, ...estructura, ...buenos].sort((a, b) => a.pagina - b.pagina || a.item - b.item);
     return { modo: "articulado", sinTexto, entradas: todo.map((c) => aEntrada(c, c.tipo === "estructura")) };
   }
 
-  const aps = apartadosCoherentes(deduplicarUltima(cands.filter((c) => c.tipo === "apartado")));
+  const aps = sinSaltos(apartadosCoherentes(deduplicarUltima(cands.filter((c) => c.tipo === "apartado"))));
   const principales = aps.filter((a) => a.nivel <= 2);
   if (principales.length >= 3) {
     const otros = deduplicarUltima(cands.filter((c) => c.tipo === "otro" || c.tipo === "estructura"));
