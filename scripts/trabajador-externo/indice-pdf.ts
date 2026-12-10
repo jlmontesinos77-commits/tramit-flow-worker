@@ -23,6 +23,17 @@
 // y los numeros tienen que ir creciendo (con vuelta a 1 si el PDF junta varias
 // normas).
 //
+// 10/12/2026, tras repasar 526 normas al azar:
+//   - Si el documento no es un articulado, o lo que saco el OCR antiguo es ruido
+//     (cabeceras repetidas, lineas de sumario, numeros sueltos), el indice va por
+//     paginas, con el primer renglon propio de cada una, en vez de articulos falsos.
+//   - Cuando la numeracion vuelve a empezar sin un titulo o anexo que lo explique
+//     (varios documentos en un PDF), cada tramo va bajo su «Parte N»; las listas
+//     numeradas de dos o tres renglones que se colaban como apartados se quitan.
+//   - Encabezados mas estrictos: un apartado es un titulo, no una frase; el titulo
+//     se corta donde empieza el parrafo; los marcadores del PDF se parten en numero
+//     y titulo y se quitan los que son parrafos o nombres de fichero.
+//
 // Es codigo puro, sin React ni pdf.js: lo usa el visor y lo usa la comprobacion
 // de todas las normas, para que lo que se mide sea exactamente lo que se ve.
 
@@ -125,6 +136,43 @@ function numeroArticulo(n: string): number | null {
   return o ?? null;
 }
 
+// Un titulo que se puede leer: alguna palabra de verdad y poco ruido de OCR.
+const LETRA = "A-Za-zÁÉÍÓÚÀÈÒÜÏÑÇáéíóúàèòüïñç";
+export function legible(t: string): boolean {
+  const s = t.trim();
+  if (!s) return false;
+  if (!new RegExp(`[${LETRA}]*[AEIOUÁÉÍÓÚÀÈÒaeiouáéíóúàèò][${LETRA}]*`).test(s)) return false;
+  const palabras = s.split(/\s+/).filter((w) => new RegExp(`[${LETRA}]`).test(w));
+  const letras = (w: string) => w.replace(new RegExp(`[^${LETRA}]`, "g"), "").length;
+  const conVocal = (w: string) => /[AEIOUÁÉÍÓÚÀÈÒaeiouáéíóúàèò]/.test(w);
+  if (!palabras.some((w) => letras(w) >= 4 && conVocal(w)) && palabras.filter((w) => letras(w) >= 3 && conVocal(w)).length < 2) return false;
+  const sueltas = palabras.filter((w) => w.replace(new RegExp(`[^${LETRA}]`, "g"), "").length <= 1).length;
+  if (palabras.length >= 4 && sueltas / palabras.length > 0.4) return false;
+  const ruido = (s.match(/[~|=_¬^`{}<>\\#*¡!?¿;]/g) ?? []).length;
+  return ruido / s.length <= 0.12;
+}
+
+// Titulo sin el ruido del final (sellos y firmas que el OCR pega al renglon) y sin
+// el principio del parrafo cuando viene en la misma linea («Objeto.- El presente…»).
+export function tituloLimpio(t: string): string {
+  let s = t.replace(/_/g, " ").replace(/\s+/g, " ").trim();
+  s = s.replace(/^[\s|~=¬»«—–\-.,:;\]\[)(]+(?=\S)/, "");
+  s = s.replace(/^["“”'’]\s+/, "");
+  s = s.replace(/(\s[~|=¬]+|[~|=¬]+\s|\s[—–]{2,}).*$/, "");
+  const corte = s.search(new RegExp(`(?<=[${LETRA})]{3})\\.\\s?[-–—]\\s|(?<=[${LETRA})]{3})\\.\\s+(?=[A-ZÁÉÍÓÚ¿][a-záéíóúñ]+\\s)`));
+  if (corte >= 3) s = s.slice(0, corte);
+  return s.replace(/\.\s+\S{1,2}$/, "").replace(/[\s.:\-–—|]+$/, "").trim();
+}
+
+// Frase y no titulo: empieza como una oracion y es larga, o se queda a medias.
+const FRASE = /^(El|La|Los|Las|Un|Una|Unos|Unas|Se|Si|En|Cuando|Para|Por|Como|Cualquier|Todo|Toda|Todos|Todas|Sin|No|Queda|Quedan|Ser[áa]n?|Deber[áa]n?|Podr[áa]n?|Els|Les|Qualsevol|Quan|Per|Tot|Tots|Aquest|Aquesta|Este|Esta|Estos|Estas|Dicho|Dicha|Ning[uú]n|Ninguna|Cada|Una vegada|Pel que)\s/;
+const A_MEDIAS = /\s(de|del|la|el|los|las|que|y|e|o|u|en|a|al|con|por|para|un|una|se|su|sus|i|amb|els|les|dels|pel|per|lo|como|sobre|entre|seg[uú]n)$/i;
+function esFrase(titulo: string): boolean {
+  const n = titulo.split(/\s+/).length;
+  if (A_MEDIAS.test(titulo)) return true;
+  return n > 6 && FRASE.test(titulo);
+}
+
 type Candidato = Linea & {
   tipo: "estructura" | "articulo" | "otro" | "apartado";
   referencia: string;
@@ -156,7 +204,7 @@ function candidato(l: Linea): Candidato | null {
     const tipoE = sinTildes(m[1].toLowerCase());
     return {
       ...l, tipo: "estructura", referencia: `${m[1]} ${val}`.replace(/\s+/g, " "),
-      titulo: resto.replace(/^[.\-–—:]\s*/, ""), nivel: NIVEL_ESTRUCTURA[tipoE] ?? 1,
+      titulo: tituloLimpio(resto), nivel: NIVEL_ESTRUCTURA[tipoE] ?? 1,
       clave: claveCon(`${tipoE} ${val}`, resto),
     };
   }
@@ -173,13 +221,21 @@ function candidato(l: Linea): Candidato | null {
     const palabra = /^article/i.test(t) ? "Article" : /^artigo/i.test(t) ? "Artigo" : /^artikulua/i.test(t) ? "Artikulua" : "Artículo";
     const ref = `${palabra} ${m[1]}${m[2] ? " " + m[2] : ""}`;
     return {
-      ...l, tipo: "articulo", referencia: ref, titulo: resto.replace(/^[.\-–—:)|]\s*/, ""), nivel: 2, num,
+      ...l, tipo: "articulo", referencia: ref, titulo: tituloLimpio(resto), nivel: 2, num,
       nums: /^\d/.test(m[1]) ? m[1].split(/[.\-]/).filter(Boolean).map(Number) : [num],
       clave: sinTildes(`art ${m[1]} ${m[2] ?? ""}`.toLowerCase()).trim(),
     };
   }
   m = t.match(OTROS);
   if (m) {
+    const an = t.match(/^(ANEXO|Anexo|ANNEX|Annex)(\s+(?:[IVXLC]+|\d+|[A-Z])\b)?\s*[.:\-–—]*\s*(.*)$/);
+    if (an) {
+      const resto = an[3].trim();
+      // «Anexo II y IV, para la declaracion…»: una cita que empieza renglon.
+      if (/^[,;]/.test(resto) || /^(y|e|o|i|de|del|que|en|para|al|a|se|con)\b/.test(resto) || /^[a-záéíóúñ]/.test(resto) || /[a-záéíóúñ]-$/.test(resto)) return null;
+      const ref = `${an[1]}${an[2] ?? ""}`.replace(/\s+/g, " ");
+      return { ...l, tipo: "otro", referencia: ref, titulo: tituloLimpio(resto).slice(0, 160), nivel: 1, clave: claveCon(ref, resto) };
+    }
     const partes = t.split(/[.\-–—:]\s+/);
     return {
       ...l, tipo: "otro", referencia: partes[0].slice(0, 80), titulo: partes.slice(1).join(". ").slice(0, 160), nivel: 1,
@@ -188,15 +244,17 @@ function candidato(l: Linea): Candidato | null {
   }
   m = t.match(APARTADO);
   if (m && t.length <= 140) {
-    const titulo = m[2].trim();
-    // Un apartado es un titulo: en mayusculas, o corto y terminado sin seguir la frase.
-    const esTitulo = mayusculas(titulo) >= 0.7 || (titulo.length <= 90 && !/[,;]$/.test(titulo) && /\.$|[A-Za-zÁÉÍÓÚáéíóú]$/.test(titulo) && titulo.split(" ").length <= 12);
+    const titulo = tituloLimpio(m[2]);
+    if (titulo.length < 3 || !legible(titulo)) return null;
+    if (/\d[.,]\d{2}(\s*(€|euros?|ptas?|%))?\s*\W*$/i.test(titulo)) return null; // fila de una tabla de importes
+    // Un apartado es un titulo: en mayusculas, o corto y que no es una frase.
+    const esTitulo = mayusculas(titulo) >= 0.7 || (titulo.length <= 80 && !/[,;]$/.test(titulo) && titulo.split(" ").length <= 10 && !esFrase(titulo));
     if (!esTitulo) return null;
     if (/^[,;]/.test(titulo)) return null;
     if (/^\d{4}$/.test(m[1])) return null; // un año
     const prof = m[1].split(".").length;
     return {
-      ...l, tipo: "apartado", referencia: m[1], titulo: titulo.replace(/[.:]$/, ""), nivel: prof - 1,
+      ...l, tipo: "apartado", referencia: m[1], titulo, nivel: prof - 1,
       clave: claveCon(`ap ${m[1]}`, titulo),
     };
   }
@@ -358,6 +416,25 @@ function titulosEnOrden(c: Candidato[]): Candidato[] {
   return c.filter((x) => !(x.tipo === "estructura" && x.nivel === 0) || quedan.has(x));
 }
 
+// Lo mismo para titulos, capitulos y secciones, pero un «Capitulo I. Disposiciones
+// generales» que vuelve a salir bajo otro titulo no es el del sumario: es otro
+// capitulo. Solo es repeticion si en medio no hay un encabezado de mas rango.
+function deduplicarEstructura(c: Candidato[]): Candidato[] {
+  // La clave lleva la del encabezado de mas rango del que cuelga: el «Capitulo I»
+  // del Titulo II del sumario y el del cuerpo son el mismo; el del Titulo III, otro.
+  const padres: (string | undefined)[] = [];
+  const claves = c.map((x) => {
+    if (x.tipo !== "estructura") return x.clave;
+    padres.length = x.nivel;
+    const padre = [...padres].reverse().find((k) => k !== undefined) ?? "";
+    padres[x.nivel] = x.clave;
+    return x.clave + "@" + padre;
+  });
+  const ultima = new Map<string, number>();
+  claves.forEach((k, i) => ultima.set(k, i));
+  return c.filter((_, i) => ultima.get(claves[i]) === i);
+}
+
 function deduplicarUltima(c: Candidato[]): Candidato[] {
   const ultima = new Map<string, number>();
   c.forEach((x, i) => ultima.set(x.clave, i));
@@ -383,15 +460,67 @@ function aEntrada(c: Candidato, estructural: boolean): EntradaIndice {
 export type ArticuloOcr = { referencia: string | null; titulo: string | null; pagina_ini: number | null; orden: number | null };
 
 export function indiceDesdePdf(paginas: PaginaPdf[], marcadores: MarcadorPdf[] = [], ocr: ArticuloOcr[] = []): IndicePdf {
-  const r = indiceSoloPdf(paginas, marcadores);
+  const porPagina = paginas.map((p, i) => lineasDePagina(p, i));
+  let r = indiceSoloPdf(porPagina, marcadores);
+  if (r.modo !== "paginas") {
+    // Numeracion que vuelve a empezar: cada tramo bajo su parte; listas fuera.
+    const pulidas = agruparPartes(r.entradas, (p, item) => rotuloEncima(porPagina[p] ?? [], item));
+    r = pulidas.filter((e) => !e.clave.startsWith("g")).length >= 3 ? { ...r, entradas: pulidas } : indicePorPaginas(titulosDePagina(porPagina, pulidas), r.sinTexto);
+  }
   // Escaneado sin texto: si el OCR de la norma ya saco sus articulos con su pagina,
   // el indice son esos articulos (el salto va a su pagina; dentro de la pagina no se
-  // sabe donde, porque el PDF no tiene texto).
+  // sabe donde, porque el PDF no tiene texto). Solo si lo que saco es un articulado
+  // de verdad: si es ruido o una fila por pagina, el indice va por paginas, con el
+  // primer renglon de cada una cuando el OCR lo leyo bien.
   if (r.modo === "paginas" && r.sinTexto) {
-    const deOcr = indiceDesdeOcr(ocr, paginas.length);
-    if (deOcr.length >= 3) return { modo: "ocr", sinTexto: true, entradas: deOcr };
+    const filas = ocr.filter((a) => !ES_FILA_PAGINA.test((a.referencia ?? "").trim()));
+    const deOcr = ocrFiable(indiceDesdeOcr(filas, paginas.length));
+    if (deOcr) return { modo: "ocr", sinTexto: true, entradas: agruparPartes(deOcr, () => "") };
+    const dePagina: string[] = new Array(paginas.length).fill("");
+    const candidatas: string[][] = dePagina.map(() => []);
+    for (const a of ocr) {
+      const m = (a.referencia ?? "").trim().match(ES_FILA_PAGINA);
+      const pag = a.pagina_ini ?? (m ? Number(m[1]) : null);
+      if (!m || !pag || pag < 1 || pag > paginas.length) continue;
+      const t = tituloLimpio(a.titulo ?? "");
+      if (t.length >= 6 && legible(t)) candidatas[pag - 1].push(t);
+    }
+    return indicePorPaginas(sinCabeceras(candidatas), true);
   }
   return r;
+}
+
+const ES_FILA_PAGINA = /^p[aá]g(?:ina)?\.?\s*(\d+)$/i;
+const ES_ENCABEZADO_OCR = /^(art|cap|sec|subsec|t[ií]t|anexo|annex|ap[eé]ndi|disposici|pre[aá]mbul|exposici|libro|llibre|parte?\b|\d)/i;
+
+// Lo que saco el OCR antiguo vale de indice si la mayoria son encabezados de verdad.
+// Se quitan las lineas de sumario, las citas («Articulo 2 | 91 de R.G.U.»), los
+// numeros sueltos que no siguen la cuenta («45 ESCALA») y los titulos que son ruido.
+export function ocrFiable(entradas: EntradaIndice[]): EntradaIndice[] | null {
+  if (entradas.length < 3) return null;
+  const buenas: EntradaIndice[] = [];
+  let ultimoSuelto = 0;
+  for (const e of entradas) {
+    const ref = e.referencia.trim();
+    if (!ES_ENCABEZADO_OCR.test(ref) || ref.length > 60) continue;
+    if (PUNTOS_GUIA.test(e.titulo) || PUNTOS_GUIA.test(ref)) continue;
+    const titulo = tituloLimpio(e.titulo);
+    const esNumero = /^\d/.test(ref);
+    const esArticulo = /^art/i.test(ref);
+    // Cita, no encabezado: detras del articulo sigue la frase en minuscula o un numero.
+    if (esArticulo && /^[a-záéíóúñ\d]/.test(titulo) && !/^\d+[.)]?\s*$/.test(titulo)) continue;
+    if (esNumero) {
+      if (!titulo || !legible(titulo) || esFrase(titulo)) continue;
+      if (/^\d+$/.test(ref)) {
+        const v = Number(ref);
+        if (v > ultimoSuelto + 3 && v !== 1) continue;
+        ultimoSuelto = v;
+      }
+    }
+    buenas.push({ ...e, titulo: titulo && legible(titulo) ? titulo.slice(0, 140) : "" });
+  }
+  if (buenas.length < 3 || buenas.length < entradas.length * 0.5) return null;
+  return buenas;
 }
 
 // Entradas del OCR: solo encabezados (no los subapartados «Articulo 4 · 2» del
@@ -440,9 +569,57 @@ export function indiceDesdeOcr(ocr: ArticuloOcr[], n: number): EntradaIndice[] {
   return res;
 }
 
-function indiceSoloPdf(paginas: PaginaPdf[], marcadores: MarcadorPdf[]): IndicePdf {
-  const n = paginas.length;
-  const porPagina = paginas.map((p, i) => lineasDePagina(p, i));
+// «Articulo 5. Objeto» de un marcador: numero por un lado y titulo por otro.
+const MARCADOR_PARTES = new RegExp(
+  "^((?:ART[IÍ]CULO|Art[ií]culo|ARTICLE|Article|ARTIGO|Artigo|Art\\.)\\s*(?:\\d+(?:[.\\-]\\d+)*\\s?[ºª°]?|[A-Za-zÁÉÍÓÚáéíóú]+)(?:\\s(?:bis|ter|qu[aá]ter))?" +
+    "|(?:LIBRO|Libro|LLIBRE|Llibre|PARTE|Parte|T[IÍ]TULO|T[ií]tulo|T[IÍ]TOL|T[ií]tol|CAP[IÍ]TULO|Cap[ií]tulo|CAP[IÍ]TOL|Cap[ií]tol|CAP\\.|SECCI[OÓ]N?|Secci[oó]n?|SUBSECCI[OÓ]N?|Subsecci[oó]n?|ANEXO|Anexo|ANNEX|Annex|AP[EÉ]NDICE|Ap[eé]ndice)\\s+(?:[IVXLCDM]+|\\d+\\.?\\s?[ºª°]?|[A-Za-zÁÉÍÓÚáéíóú]+)" +
+    "|(?:Disposici[oó]n?|DISPOSICI[OÓ]N?)\\s+\\S+(?:\\s+(?!de\\b)[a-záéíóú]+)?" +
+    "|\\d{1,2}(?:\\.\\d{1,3}){0,3})" +
+    "(?:\\s*[.:\\-–—)]+\\s*|\\s+)(\\S.*)$",
+);
+export function partirMarcador(t: string): { referencia: string; titulo: string } {
+  const s = t.replace(/\s+/g, " ").trim();
+  const m = s.match(MARCADOR_PARTES);
+  if (m && m[1].length <= 45) return { referencia: m[1].replace(/[.:]$/, ""), titulo: m[2].replace(/[.:]$/, "").slice(0, 160) };
+  // Sin numero: si es corto va tal cual; si es largo, es un titulo sin referencia.
+  return s.length <= 60 ? { referencia: s.replace(/(?<=[a-záéíóúñ])[.:]$/, ""), titulo: "" } : { referencia: "", titulo: s.slice(0, 160) };
+}
+
+// Marcadores que no son encabezados: parrafos y elementos de lista que Word marca
+// solos, y nombres de fichero.
+function marcadorDeParrafo(t: string): boolean {
+  const s = t.trim();
+  if (/\.(pdf|docx?|dwg|jpe?g|png|tiff?)$/i.test(s)) return true;
+  if (/^[–\-•▪·*○■□>]\s/.test(s)) return true;
+  if (s.length > 160) return true;
+  return s.length > 70 && /^[a-z]\s?[.)]\s/.test(s);
+}
+
+// Marcadores que traen titulos, capitulos y secciones todos al mismo nivel (los del
+// BOE): se sangran por lo que son, para que un «Capitulo I» que se repite en cada
+// titulo se vea debajo del suyo, y los articulos debajo de su capitulo o seccion.
+function sangrarPorRango(entradas: EntradaIndice[]): EntradaIndice[] {
+  const ESTR = [0, 2, 3, 4];
+  const rg = entradas.map((e) => rango(e.referencia));
+  const minimo = new Map<number, number>();
+  entradas.forEach((e, i) => { if (ESTR.includes(rg[i])) minimo.set(rg[i], Math.min(minimo.get(rg[i]) ?? 9, e.nivel)); });
+  const presentes = ESTR.filter((r) => minimo.has(r));
+  if (presentes.length < 2 || new Set(presentes.map((r) => minimo.get(r))).size !== 1) return entradas;
+  let ultimo = -1;
+  return entradas.map((e, i) => {
+    const r = rg[i];
+    if (ESTR.includes(r)) {
+      ultimo = Math.min(5, e.nivel + presentes.indexOf(r));
+      return { ...e, nivel: ultimo, estructural: true };
+    }
+    if (r === 1) { ultimo = -1; return e; } // anexos y disposiciones cierran la estructura
+    if (r === 6 && ultimo >= 0) return { ...e, nivel: Math.min(5, Math.max(e.nivel, ultimo + 1)) };
+    return e;
+  });
+}
+
+function indiceSoloPdf(porPagina: Linea[][], marcadores: MarcadorPdf[]): IndicePdf {
+  const n = porPagina.length;
   const caracteres = porPagina.reduce((s, ls) => s + ls.reduce((t, l) => t + l.texto.length, 0), 0);
   const sinTexto = caracteres < 40 * Math.max(1, n) * 0.25;
 
@@ -452,20 +629,22 @@ function indiceSoloPdf(paginas: PaginaPdf[], marcadores: MarcadorPdf[]): IndiceP
   // sirven de indice.
   const conPalabras = buenos.filter((m) => /[A-Za-zÁÉÍÓÚáéíóúÑñ]{4}/.test(m.titulo) && !/\.(pdf|docx?|dwg)$/i.test(m.titulo.trim()));
   if (conPalabras.length < buenos.length * 0.6) buenos = [];
+  // Si la mitad son parrafos, los marcadores no son un indice; si son pocos, se quitan.
+  const encabezados = buenos.filter((m) => !marcadorDeParrafo(m.titulo));
+  buenos = encabezados.length < buenos.length * 0.5 ? [] : encabezados;
   const delTexto = buenos.length >= 3 && buenos.length < 10 ? indiceDelTexto(porPagina, sinTexto) : null;
   if (buenos.length >= 3 && !(delTexto && delTexto.modo !== "paginas" && delTexto.entradas.length > buenos.length * 2)) {
     return {
       modo: "marcadores",
       sinTexto,
-      entradas: buenos.map((m, i) => ({
+      entradas: sangrarPorRango(buenos.map((m, i) => ({
         clave: `m${i}`,
-        referencia: m.titulo.trim().slice(0, 120),
-        titulo: "",
+        ...partirMarcador(m.titulo),
         nivel: Math.min(m.nivel, 5),
         estructural: m.nivel === 0,
         pagina: m.pagina as number,
         item: lineaDelTitulo(porPagina[m.pagina as number] ?? [], m.titulo),
-      })),
+      }))),
     };
   }
 
@@ -490,7 +669,7 @@ function indiceDelTexto(porPagina: Linea[][], sinTexto: boolean): IndicePdf {
   const arts = deduplicarCitas(cands.filter((c) => c.tipo === "articulo"));
   const coherentes = articulosCoherentes(arts);
   if (coherentes.size >= 3) {
-    const estructura = titulosEnOrden(deduplicarUltima(cands.filter((c) => c.tipo === "estructura" || c.tipo === "otro")));
+    const estructura = titulosEnOrden(deduplicarEstructura(cands.filter((c) => c.tipo === "estructura" || c.tipo === "otro")));
     const buenos = arts.filter((a) => coherentes.has(a));
     // Lo que va antes del articulado (memoria, justificacion) entra por sus apartados
     // principales, para que esas paginas tambien tengan indice.
@@ -509,19 +688,181 @@ function indiceDelTexto(porPagina: Linea[][], sinTexto: boolean): IndicePdf {
   }
 
   // 4. Una entrada por pagina.
+  return indicePorPaginas(titulosDePagina(porPagina, cands.filter((c) => c.tipo !== "apartado" || mayusculas(c.titulo) >= 0.7).map((c) => aEntrada(c, false))), sinTexto);
+}
+
+// ------------------------------------------------------------------ por paginas
+
+const claveLinea = (t: string) => sinTildes(t.toLowerCase()).replace(/[^a-z]/g, "").slice(0, 30);
+
+// De los renglones candidatos de cada pagina, el primero que no es una cabecera que
+// se repite de pagina en pagina (el nombre del plan, «NORMAS URBANISTICAS»…).
+function sinCabeceras(candidatas: string[][]): string[] {
+  const veces = new Map<string, number>();
+  for (const c of candidatas) for (const k of new Set(c.map(claveLinea))) if (k.length >= 4) veces.set(k, (veces.get(k) ?? 0) + 1);
+  const tope = Math.max(3, Math.ceil(candidatas.length * 0.2));
+  return candidatas.map((c) => c.find((t) => (veces.get(claveLinea(t)) ?? 0) < tope && claveLinea(t).length >= 4) ?? "");
+}
+
+// Titulo de cada pagina para el indice por paginas: el encabezado que se haya
+// reconocido en ella, si lo hay; si no, su primer renglon con cuerpo (dos palabras
+// de verdad) que no sea la cabecera repetida.
+function titulosDePagina(porPagina: Linea[][], encabezados: EntradaIndice[] = []): string[] {
+  const dePagina = new Map<number, string>();
+  for (const e of encabezados) {
+    if (e.clave.startsWith("g") || dePagina.has(e.pagina)) continue;
+    dePagina.set(e.pagina, `${e.referencia} ${e.titulo}`.trim());
+  }
+  const conCuerpo = (t: string) => t.split(/\s+/).filter((w) => w.replace(new RegExp(`[^${LETRA}]`, "g"), "").length >= 4).length >= 2;
+  const libres = sinCabeceras(
+    porPagina.map((ls) => ls.filter((l) => l.texto.length >= 10 && l.texto.length <= 160 && legible(l.texto) && conCuerpo(l.texto)).slice(0, 5).map((l) => tituloLimpio(l.texto))),
+  );
+  return libres.map((t, i) => dePagina.get(i) ?? t);
+}
+
+// El rotulo en mayusculas que va justo encima de donde vuelve a empezar la cuenta
+// («ORDENANZA FISCAL N.º 3», «ANEJO DE CALCULO»): titulo de la parte.
+function rotuloEncima(lineas: Linea[], item: number): string {
+  const antes = lineas.filter((l) => l.item < item).slice(-6).reverse();
+  const r = antes.find((l) => l.texto.length >= 8 && l.texto.length <= 120 && mayusculas(l.texto) >= 0.7 && legible(l.texto) && !candidato(l) && !/^(p[aá]g(ina|\.)?|hoja|folio)\s*\.?\s*\d/i.test(l.texto));
+  return r ? tituloLimpio(r.texto) : "";
+}
+
+function indicePorPaginas(titulos: string[], sinTexto: boolean): IndicePdf {
   return {
     modo: "paginas",
     sinTexto,
-    entradas: Array.from({ length: n }, (_, i) => ({
+    entradas: titulos.map((t, i) => ({
       clave: `p${i}`,
       referencia: `Página ${i + 1}`,
-      titulo: (porPagina[i]?.find((l) => l.texto.length >= 6)?.texto ?? "").slice(0, 90),
+      titulo: t.slice(0, 90),
       nivel: 0,
       estructural: false,
       pagina: i,
       item: -1,
     })),
   };
+}
+
+// ------------------------------------------------------------------ partes
+
+// Rango de un encabezado por lo que dice, para saber quien cuelga de quien: libro y
+// titulo, anexo, capitulo, seccion, articulo y apartado numerado.
+function rango(ref: string): number {
+  const r = sinTildes(ref.toLowerCase()).trim();
+  if (/^(libro|llibre|parte?|titulo|titol)\b/.test(r)) return 0;
+  if (/^(anexo|annex|apendi|disposici|preambul|exposici)/.test(r)) return 1;
+  if (/^cap(itulo|itol|\.)/.test(r)) return 2;
+  if (/^seccio/.test(r)) return 3;
+  if (/^subseccio/.test(r)) return 4;
+  if (/^(art|article|artigo|artikulua)/.test(r)) return 6;
+  if (/^\d{1,2}(\.\d{1,3}){0,3}\.?$/.test(r)) return 10 + r.replace(/\.$/, "").split(".").length;
+  return 5;
+}
+
+function alPrincipio(ref: string, r: number): boolean {
+  if (r >= 10) return Number(ref.split(".")[0]) <= 2;
+  const v = ref.trim().split(/\s+/).slice(1).join(" ").replace(/[.ºª°]/g, "").trim();
+  if (r === 6) return (numeroArticulo(v) ?? 99) <= 2;
+  return (romano(v) ?? 99) <= 1;
+}
+
+// Cuando una referencia vuelve a salir («Articulo 1», «1», «Capitulo I») sin que en
+// medio haya un encabezado de mas rango que lo explique, el PDF junta varios
+// documentos: cada tramo va bajo una «Parte N» con el primer renglon de su pagina.
+// Si lo que vuelve a empezar son uno o dos renglones numerados y luego sigue la
+// cuenta de antes, era una lista del texto y se quita.
+export function agruparPartes(entradas: EntradaIndice[], tituloDeParte: (pagina: number, item: number) => string): EntradaIndice[] {
+  const E = entradas;
+  const rg = E.map((e) => rango(e.referencia));
+  const clave = (e: EntradaIndice) => sinTildes(e.referencia.toLowerCase()).replace(/[\s.]+$/, "").replace(/\s+/g, " ");
+  const nums = (e: EntradaIndice) => e.referencia.replace(/\.$/, "").split(".").map(Number);
+  const fuera = new Set<number>();
+  const inicios: number[] = [];
+  let vistos = new Map<string, number>();
+  let desde = 0;
+  for (let i = 0; i < E.length; i++) {
+    if (fuera.has(i)) continue;
+    const r = rg[i];
+    if (r === 5 || r === 1 || !E[i].referencia) continue; // texto libre y anexos no abren parte
+    const k = clave(E[i]);
+    const previo = vistos.get(k);
+    if (previo !== undefined && previo >= desde) {
+      let explicado = false;
+      for (let j = i - 1; j > previo && j >= i - 4000; j--) {
+        if (fuera.has(j)) continue;
+        if (rg[j] < r || E[j].nivel < E[i].nivel) { explicado = true; break; }
+      }
+      if (!explicado && r >= 10) {
+        // ¿Lista de uno o dos renglones? Se mira cuanto dura la cuenta nueva antes
+        // de que vuelva la de antes.
+        const tramo: number[] = [i];
+        let ultimo = nums(E[i]);
+        for (let j = i + 1; j < E.length && tramo.length < 300; j++) {
+          if (rg[j] < 10) break;
+          const v = nums(E[j]);
+          if (!(menorIgual(ultimo, v) && v[0] <= ultimo[0] + 1)) break;
+          tramo.push(j);
+          ultimo = v;
+        }
+        // Lista del texto, no otro documento: dos renglones, o todos en la misma pagina.
+        if (tramo.length < 3 || E[tramo[tramo.length - 1]].pagina === E[i].pagina) {
+          tramo.forEach((x) => fuera.add(x));
+          continue;
+        }
+      }
+      if (!explicado && r <= 4) {
+        // Sumario sin puntos: un bloque de titulos y capitulos, sin articulos, que
+        // vuelve a salir entero mas adelante. Se quita el bloque, no se abre parte.
+        const bloque: number[] = [];
+        for (let j = desde; j < i; j++) if (!fuera.has(j)) bloque.push(j);
+        if (bloque.length >= 2 && !bloque.some((j) => rg[j] >= 6)) {
+          const despues = new Set<string>();
+          for (let j = i; j < E.length; j++) despues.add(clave(E[j]));
+          const conClave = bloque.filter((j) => rg[j] <= 4 && rg[j] !== 1);
+          if (conClave.filter((j) => despues.has(clave(E[j]))).length >= conClave.length * 0.6) {
+            // (el preambulo que va justo antes del cuerpo se queda)
+            const ultimoDelBloque = bloque[bloque.length - 1];
+            bloque.forEach((j) => (j === ultimoDelBloque && /^(pre[aá]mbul|exposici)/i.test(E[j].referencia)) || fuera.add(j));
+            desde = i;
+            vistos = new Map([[k, i]]);
+            continue;
+          }
+        }
+      }
+      // Solo abre parte lo que vuelve al principio («Articulo 1», «1», «Capitulo I»):
+      // un «Capitulo 3» repetido suelto es una errata del documento.
+      if (!explicado && !alPrincipio(E[i].referencia, r)) {
+        vistos.set(k, i);
+        continue;
+      }
+      if (!explicado) {
+        inicios.push(i);
+        desde = i;
+        vistos = new Map();
+      }
+    }
+    vistos.set(k, i);
+  }
+  if (!inicios.length && !fuera.size) return entradas;
+  const res: EntradaIndice[] = [];
+  const parte = (n: number, e: EntradaIndice): EntradaIndice => ({
+    clave: `g${n}`, referencia: `Parte ${n}`, titulo: tituloDeParte(e.pagina, e.item).slice(0, 90), nivel: 0, estructural: true, pagina: e.pagina, item: -1,
+  });
+  // El renglon de la pagina no vale de titulo de la parte si es su primer apartado.
+  const distinto = (p: EntradaIndice, e: EntradaIndice): EntradaIndice => {
+    const a = claveLinea(p.titulo), b = claveLinea(`${e.referencia} ${e.titulo}`);
+    return a && b && (a.includes(b.slice(0, 12)) || b.includes(a.slice(0, 12))) ? { ...p, titulo: "" } : p;
+  };
+  const primera = E.findIndex((_, i) => !fuera.has(i));
+  let n = 1;
+  E.forEach((e, i) => {
+    if (fuera.has(i)) return;
+    if (inicios.length && i === primera) res.push(distinto(parte(n++, e), e));
+    if (inicios.includes(i)) res.push(distinto(parte(n++, e), e));
+    res.push(e);
+  });
+  return res;
 }
 
 // Un mismo «Articulo N» repetido: si hay uno en una pagina de sumario ya se quito;
