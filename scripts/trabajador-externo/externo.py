@@ -2417,9 +2417,9 @@ def hacer_completar():
 # --------------------------------------------------------------------------
 CAJETIN_MIN = int(os.environ.get("CAJETIN_MIN", "120"))
 MAX_CAJETIN = int(os.environ.get("MAX_CAJETIN", "0"))
-CAJETIN_PPP = 150
+CAJETIN_PPP = 120
 CAJETIN_MPX = 30          # tope de un recorte: mas es memoria de tesseract tirada
-CAJETIN_FRANJA = 0.28     # parte de la hoja que se mira por abajo y por la derecha
+CAJETIN_FRANJA = 0.24     # parte de la hoja que se mira por abajo y por la derecha
 
 
 def _cajetin_pagina(f: str) -> tuple[float, float, int]:
@@ -2456,7 +2456,7 @@ def _cajetin_ocr(f: str, d: str, nombre: str, x: float, y: float, w: float, h: f
     if r.returncode != 0 or not os.path.exists(base + ".png"):
         raise RuntimeError("pdftoppm: " + r.stderr.decode(errors="replace")[-200:])
     r = subprocess.run(["tesseract", base + ".png", "stdout", "-l", "spa", "--psm", "11"],
-                       capture_output=True, timeout=420)
+                       capture_output=True, timeout=240)
     if r.returncode != 0:
         raise RuntimeError("tesseract: " + r.stderr.decode(errors="replace")[-200:])
     return r.stdout.decode("utf-8", errors="replace")
@@ -2464,6 +2464,17 @@ def _cajetin_ocr(f: str, d: str, nombre: str, x: float, y: float, w: float, h: f
 
 def _letras(t: str) -> int:
     return len(re.findall(r"[A-Za-zÁÉÍÓÚÜÑÇÀÈÒáéíóúüñçàèò]", t or ""))
+
+
+def _cajetin_limpio(t: str) -> str:
+    """Solo las lineas con alguna palabra de verdad: el OCR del dibujo del plano
+    da cientos de lineas de una o dos letras que se comian el tope del texto."""
+    buenas = []
+    for l in (t or "").splitlines():
+        l = re.sub(r"\s+", " ", l).strip()
+        if len(l) >= 6 and re.search(r"[A-Za-zÁÉÍÓÚÜÑÇÀÈÒáéíóúüñçàèò]{4}", l):
+            buenas.append(l)
+    return "\n".join(buenas)
 
 
 def cajetin_uno(p: dict) -> dict:
@@ -2476,6 +2487,9 @@ def cajetin_uno(p: dict) -> dict:
         with open(f, "wb") as fh:
             fh.write(datos)
         w, h, hojas = _cajetin_pagina(f)
+        if hojas > 1:
+            # varias hojas en un PDF: no hay un titulo unico; solo se apunta cuantas son
+            return {"texto": "", "nota": f"paginas={hojas}; varias hojas; {int(w)}x{int(h)} pt"}
         fr = CAJETIN_FRANJA
         franjas = [("abajo", 0, h * (1 - fr), w, h * fr), ("derecha", w * (1 - fr), 0, w * fr, h * (1 - fr))]
         trozos = [_cajetin_texto(f, x, y, ww, hh) for _, x, y, ww, hh in franjas]
@@ -2483,7 +2497,7 @@ def cajetin_uno(p: dict) -> dict:
         if sum(_letras(t) for t in trozos) < 40:
             como = "ocr"
             trozos = [_cajetin_ocr(f, d, n, x, y, ww, hh) for n, x, y, ww, hh in franjas]
-    texto = "\n".join(t.strip()[:3000] for t in trozos if t and t.strip())
+    texto = "\n".join(x[:3000] for x in (_cajetin_limpio(t) for t in trozos) if x)
     return {"texto": texto, "nota": f"paginas={hojas}; {como}; {int(w)}x{int(h)} pt; {_letras(texto)} letras"}
 
 
