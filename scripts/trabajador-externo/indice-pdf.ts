@@ -108,7 +108,7 @@ const NIVEL_ESTRUCTURA: Record<string, number> = {
 };
 
 const ARTICULO =
-  /^(?:ART[IÍ]CULO|Art[ií]culo|ARTICLE|Article|ARTIGO|Artigo|ARTIKULUA|Artikulua|ART\s?\.|Art\s?\.|Art[ºo°]\.?|ARTº)\s*(\d+(?:[.\-]\d+)*|[A-Za-zÁÉÍÓÚáéíóú]+)\s*(?:[ºo°ª]\.?)?\s*(bis|ter|qu[aá]ter|quinquies|sexies)?\b\s*(.*)$/;
+  /^(?:ART[IÍ]CULO|Art[ií]culo|ARTICLE|Article|ARTIGO|Artigo|ARTIKULUA|Artikulua|ART\s?\.|Art\s?\.|Art[ºo°]\.?|ARTº|ART(?=\s+\d)|Art(?=\s+\d))\s*(\d+(?:[.\-]\d+)*|[A-Za-zÁÉÍÓÚáéíóú]+)\s*(?:[ºo°ª]\.?)?\s*(bis|ter|qu[aá]ter|quinquies|sexies)?\b\s*(.*)$/;
 
 const OTROS =
   /^(Disposici[oó]n\s+(?:adicional|transitoria|derogatoria|final)\b.*|DISPOSICI[OÓ]N\s+(?:ADICIONAL|TRANSITORIA|DEROGATORIA|FINAL)\b.*|DISPOSICIONES\s+(?:ADICIONALES|TRANSITORIAS|DEROGATORIAS|FINALES)\b.*|Disposiciones\s+(?:adicionales|transitorias|derogatorias|finales)\b.*|Disposici[oó]\s+(?:addicional|transit[oò]ria|derogat[oò]ria|final)\b.*|DISPOSICI[OÓ]\s+(?:ADDICIONAL|TRANSIT[OÒ]RIA|DEROGAT[OÒ]RIA|FINAL)\b.*|ANEXO\b.*|ANNEX\b.*|Anexo\s+[IVXLC\d]+\b.*|Annex\s+[IVXLC\d]+\b.*|PRE[AÁ]MBULO\b.*|PRE[AÀ]MBUL\b.*|Pre[aá]mbulo\s*$|Pre[aà]mbul\s*$|EXPOSICI[OÓ]N DE MOTIVOS\b.*|Exposici[oó]n de motivos\s*$)/;
@@ -215,7 +215,8 @@ function candidato(l: Linea): Candidato | null {
     if (num === null) return null;
     const resto = (m[3] ?? "").trim();
     // Cita en mitad de un parrafo («articulo 5 de la Ley…»): no es un encabezado.
-    if (resto && !/^[.\-–—:)|]/.test(resto) && !/^[A-ZÁÉÍÓÚÑ¿«"]/.test(resto)) return null;
+    // 12/12: «Art. 10, Calificación del suelo» (coma y titulo en mayuscula) tambien es encabezado.
+    if (resto && !/^[.\-–—:)|]/.test(resto) && !/^[A-ZÁÉÍÓÚÑ¿«"]/.test(resto) && !/^,\s*[A-ZÁÉÍÓÚÑ]/.test(resto)) return null;
     if (/^(de|del|y|o|en|a)\b/i.test(resto)) return null;
     // Se respeta la lengua del documento: «Article 5» (ca/val), «Artigo 5» (gl).
     const palabra = /^article/i.test(t) ? "Article" : /^artigo/i.test(t) ? "Artigo" : /^artikulua/i.test(t) ? "Artikulua" : "Artículo";
@@ -493,15 +494,21 @@ export function indiceDesdePdf(paginas: PaginaPdf[], marcadores: MarcadorPdf[] =
     const pulidas = agruparPartes(r.entradas, (p, item) => rotuloEncima(porPagina[p] ?? [], item));
     r = pulidas.filter((e) => !e.clave.startsWith("g")).length >= 3 ? { ...r, entradas: pulidas } : indicePorPaginas(titulosDePagina(porPagina, pulidas), r.sinTexto);
   }
+  // 12/12: articulos que la base ya conoce (con su pagina) y que el PDF no dio.
+  if (r.modo === "articulado") r = { ...r, entradas: completarConBase(r.entradas, ocr, porPagina) };
   // Escaneado sin texto: si el OCR de la norma ya saco sus articulos con su pagina,
   // el indice son esos articulos (el salto va a su pagina; dentro de la pagina no se
   // sabe donde, porque el PDF no tiene texto). Solo si lo que saco es un articulado
   // de verdad: si es ruido o una fila por pagina, el indice va por paginas, con el
   // primer renglon de cada una cuando el OCR lo leyo bien.
-  if (r.modo === "paginas" && r.sinTexto) {
+  // 12/12: tambien con texto. Si el PDF no da articulado pero la base ya tiene
+  // los articulos de la norma con su pagina, el indice son esos articulos.
+  if (r.modo === "paginas") {
     const filas = ocr.filter((a) => !ES_FILA_PAGINA.test((a.referencia ?? "").trim()));
     const deOcr = ocrFiable(indiceDesdeOcr(filas, paginas.length));
-    if (deOcr) return { modo: "ocr", sinTexto: true, entradas: agruparPartes(deOcr, () => "") };
+    if (deOcr) return { modo: "ocr", sinTexto: r.sinTexto, entradas: agruparPartes(deOcr, () => "") };
+  }
+  if (r.modo === "paginas" && r.sinTexto) {
     const dePagina: string[] = new Array(paginas.length).fill("");
     const candidatas: string[][] = dePagina.map(() => []);
     for (const a of ocr) {
@@ -514,6 +521,87 @@ export function indiceDesdePdf(paginas: PaginaPdf[], marcadores: MarcadorPdf[] =
     return indicePorPaginas(sinCabeceras(candidatas), true);
   }
   return r;
+}
+
+
+// 12/12 (Jose: «que no pase más»). El indice se saca del PDF, pero el PDF pierde
+// articulos (capa de OCR mala, «Art 51.» sin punto, el filtro de secuencia): en el
+// corpus faltaban 15.412 de 135.474 que la base ya tiene, cada uno con su pagina.
+// Se añaden los que faltan, solo si su pagina cae entre la del articulo anterior y
+// la del siguiente que si estan (si la numeracion vuelve a empezar, no se toca).
+const NUM_ART = /^(?:art[ií]culo|article|artigo|artikulua|art)\s*\.?\s*(\d+)\s*[ºª°o]?\s*(bis|ter|qu[aá]ter)?\s*$/i;
+export function completarConBase(entradas: EntradaIndice[], base: ArticuloOcr[], porPagina: Linea[][]): EntradaIndice[] {
+  if (!base.length) return entradas;
+  const n = porPagina.length;
+  const clave = (m: RegExpMatchArray) => `${Number(m[1])}${m[2] ? " " + m[2].toLowerCase() : ""}`;
+  const tiene = new Set<string>();
+  const conocidos: { num: number; pagina: number }[] = [];
+  let palabra = "Artículo";
+  let nivel = 2;
+  for (const e of entradas) {
+    const m = e.referencia.trim().match(NUM_ART);
+    if (!m) continue;
+    tiene.add(clave(m));
+    conocidos.push({ num: Number(m[1]), pagina: e.pagina });
+    if (/^article/i.test(e.referencia)) palabra = "Article";
+    else if (/^artigo/i.test(e.referencia)) palabra = "Artigo";
+    nivel = e.nivel;
+  }
+  if (conocidos.length < 3) return entradas;
+  const nuevas: EntradaIndice[] = [];
+  const vistos = new Set<string>();
+  for (const a of base) {
+    const m = (a.referencia ?? "").trim().match(NUM_ART);
+    if (!m || a.pagina_ini === null || a.pagina_ini < 1 || a.pagina_ini > n) continue;
+    const k = clave(m);
+    if (tiene.has(k) || vistos.has(k)) continue;
+    const num = Number(m[1]);
+    const p = a.pagina_ini - 1;
+    const antes = conocidos.filter((c) => c.num < num).map((c) => c.pagina);
+    const despues = conocidos.filter((c) => c.num > num).map((c) => c.pagina);
+    if (antes.length && Math.max(...antes) > p) continue;
+    if (despues.length && Math.min(...despues) < p) continue;
+    if (!antes.length && !despues.length) continue;
+    vistos.add(k);
+    const re = new RegExp(`^\\W*art\\S*\\s*\\.?\\s*${num}\\b`, "i");
+    const linea = (porPagina[p] ?? []).find((l) => re.test(sinTildes(l.texto)));
+    const t = tituloLimpio(a.titulo ?? "");
+    nuevas.push({
+      clave: `b${p}-${linea ? linea.item : num}`,
+      referencia: `${palabra} ${num}${m[2] ? " " + m[2].toLowerCase() : ""}`,
+      titulo: t && legible(t) && !esFrase(t) ? t.slice(0, 160) : "",
+      nivel,
+      estructural: false,
+      pagina: p,
+      item: linea ? linea.item : -1,
+    });
+  }
+  if (!nuevas.length) return entradas;
+  const res = [...entradas];
+  const numDe = (e: EntradaIndice) => {
+    const m = e.referencia.trim().match(NUM_ART);
+    return m ? Number(m[1]) : null;
+  };
+  for (const nueva of nuevas.sort((x, y) => x.pagina - y.pagina)) {
+    const num = numDe(nueva) as number;
+    // Va detras del ultimo articulo con numero menor; si no hay, delante del primero mayor.
+    let pos = -1;
+    for (let i = 0; i < res.length; i++) {
+      const v = numDe(res[i]);
+      if (v !== null && v < num && res[i].pagina <= nueva.pagina) pos = i;
+    }
+    if (pos >= 0) {
+      // y detras de lo que cuelga de ese articulo en su misma pagina o antes (capitulos que abren)
+      let j = pos + 1;
+      while (j < res.length && numDe(res[j]) === null && !res[j].clave.startsWith("g") &&
+        (res[j].pagina < nueva.pagina || (res[j].pagina === nueva.pagina && nueva.item >= 0 && res[j].item <= nueva.item))) j++;
+      res.splice(j, 0, nueva);
+    } else {
+      const k = res.findIndex((e) => { const v = numDe(e); return v !== null && v > num; });
+      res.splice(k < 0 ? res.length : k, 0, nueva);
+    }
+  }
+  return res;
 }
 
 const ES_FILA_PAGINA = /^p[aá]g(?:ina)?\.?\s*(\d+)$/i;
