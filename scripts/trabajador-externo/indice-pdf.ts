@@ -496,6 +496,9 @@ export function indiceDesdePdf(paginas: PaginaPdf[], marcadores: MarcadorPdf[] =
   }
   // 12/12: articulos que la base ya conoce (con su pagina) y que el PDF no dio.
   if (r.modo === "articulado") r = { ...r, entradas: completarConBase(r.entradas, ocr, porPagina) };
+  // 12/12: rotulos repetidos bajo el mismo padre (listas, «Capitulo 6» + «1 Objeto»,
+  // la linea del sumario y la del cuerpo, cabeceras sin titulo).
+  if (r.modo === "articulado" || r.modo === "apartados") r = { ...r, entradas: limpiarRepetidas(r.entradas) };
   // Escaneado sin texto: si el OCR de la norma ya saco sus articulos con su pagina,
   // el indice son esos articulos (el salto va a su pagina; dentro de la pagina no se
   // sabe donde, porque el PDF no tiene texto). Solo si lo que saco es un articulado
@@ -609,6 +612,89 @@ export function completarConBase(entradas: EntradaIndice[], base: ArticuloOcr[],
     }
   }
   return res;
+}
+
+
+// 12/12 (Jose: «que no pase más»). En el corpus habia 1.360 indices con el mismo
+// rotulo dos o mas veces bajo el mismo padre. Cuatro causas, cuatro reglas:
+//  - «Capitulo 6» + «1 Objeto», «2 Clasificacion»…: el numero es «6.1», «6.2»…
+//  - el mismo rotulo sin titulo (cabecera de pagina o cita) y con titulo: queda el que lo tiene
+//  - el mismo rotulo con el mismo titulo (sumario y cuerpo): queda el ultimo
+//  - una lista numerada tomada por apartados («3 Mediante ingreso…»): queda el que va
+//    en mayusculas (si todos van igual, se quedan todos)
+// Listas «1 Alineaciones, 2 Alturas…» que cuelgan de un apartado numerado
+// (5.4.2) salen con nivel de titulo y se repiten por todo el documento: se sangran
+// bajo su apartado. Solo series que empiezan en 1 justo detras de un apartado con
+// puntos (o de nivel 1 o mas) y siguen 2, 3…, de al menos dos renglones.
+export function sangrarListas(entradas: EntradaIndice[]): EntradaIndice[] {
+  const out = entradas.slice();
+  let cambia = false;
+  for (let i = 1; i < out.length; i++) {
+    const ancla = out[i - 1];
+    if (ancla.clave.startsWith("g") || /^\d{1,2}$/.test(ancla.referencia.trim())) continue;
+    if (!(ancla.nivel >= 1 || /\d\.\d/.test(ancla.referencia))) continue;
+    if (out[i].referencia.trim() !== "1" || out[i].nivel > ancla.nivel) continue;
+    let j = i;
+    while (j + 1 < out.length && out[j + 1].referencia.trim() === String(j + 2 - i) && out[j + 1].nivel === out[i].nivel) j++;
+    if (j === i) continue;
+    for (let k = i; k <= j; k++) out[k] = { ...out[k], nivel: ancla.nivel + 1 };
+    cambia = true;
+    i = j;
+  }
+  return cambia ? out : entradas;
+}
+
+export function limpiarRepetidas(entradasIn: EntradaIndice[]): EntradaIndice[] {
+  const entradas = sangrarListas(entradasIn);
+  // padre de cada entrada: la ultima anterior de nivel menor (dentro de su parte)
+  const padre: number[] = [];
+  const pila: number[] = [];
+  entradas.forEach((e, i) => {
+    if (e.clave.startsWith("g")) { pila.length = 0; padre.push(-1); pila.push(i); return; }
+    while (pila.length && !entradas[pila[pila.length - 1]].clave.startsWith("g") && entradas[pila[pila.length - 1]].nivel >= e.nivel) pila.pop();
+    padre.push(pila.length ? pila[pila.length - 1] : -1);
+    pila.push(i);
+  });
+  const grupos = new Map<string, number[]>();
+  entradas.forEach((e, i) => {
+    if (e.clave.startsWith("g") || !e.referencia.trim()) return;
+    const k = `${padre[i]}|${e.nivel}|${sinTildes(e.referencia.toLowerCase()).replace(/\s+/g, " ").trim()}`;
+    const l = grupos.get(k) ?? [];
+    l.push(i);
+    grupos.set(k, l);
+  });
+  const fuera = new Set<number>();
+  const cambio = new Map<number, EntradaIndice>();
+  const norm = (t: string) => sinTildes(t.toLowerCase()).replace(/[^a-z0-9]/g, "").slice(0, 12);
+  for (const l of grupos.values()) {
+    if (l.length < 2) continue;
+    const es = l.map((i) => entradas[i]);
+    // «Capitulo 6» + «1 Objeto»
+    if (es.every((e) => /^\d{1,2}\s+\S/.test(e.titulo)) && /\d\s*$/.test(es[0].referencia.trim())) {
+      for (const i of l) {
+        const e = entradas[i];
+        const m = e.titulo.match(/^(\d{1,2})\s+(.*)$/) as RegExpMatchArray;
+        cambio.set(i, { ...e, referencia: `${e.referencia.trim()}.${m[1]}`, titulo: m[2] });
+      }
+      continue;
+    }
+    let vivos = l.filter((i) => !fuera.has(i));
+    const conTitulo = vivos.filter((i) => entradas[i].titulo.trim());
+    if (conTitulo.length && conTitulo.length < vivos.length) {
+      for (const i of vivos) if (!entradas[i].titulo.trim()) fuera.add(i);
+      vivos = conTitulo;
+    }
+    // mismo titulo: el ultimo (el del cuerpo, no el del sumario)
+    const porTitulo = new Map<string, number[]>();
+    for (const i of vivos) {
+      const k = norm(entradas[i].titulo);
+      porTitulo.set(k, [...(porTitulo.get(k) ?? []), i]);
+    }
+    for (const g of porTitulo.values()) for (const i of g.slice(0, -1)) fuera.add(i);
+    vivos = vivos.filter((i) => !fuera.has(i));
+  }
+  if (!fuera.size && !cambio.size) return entradas;
+  return entradas.map((e, i) => cambio.get(i) ?? e).filter((_, i) => !fuera.has(i));
 }
 
 const ES_FILA_PAGINA = /^p[aá]g(?:ina)?\.?\s*(\d+)$/i;
