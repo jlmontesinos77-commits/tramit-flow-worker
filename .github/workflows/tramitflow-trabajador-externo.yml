@@ -40,7 +40,7 @@ jobs:
         # La cola ya impide mas de 2 descargas a la vez contra la misma web, y
         # dos carriles nunca cogen el mismo documento (la toma solo marca lo que
         # sigue pendiente). Las fichas de sede, solo en el carril «textos».
-        carril: [textos, textos-2, textos-3, textos-4, textos-5, pdfs, vistas, registros, hojas, estructura, completar, indice, cajetin]
+        carril: [textos, textos-2, textos-3, textos-4, textos-5, pdfs, vistas, registros, hojas, estructura, completar, indice, indice-2, indice-3, cajetin]
     concurrency:
       group: tramitflow-trabajador-externo-${{ matrix.carril }}
       cancel-in-progress: false
@@ -92,23 +92,23 @@ jobs:
       # Si no hay trabajo termina aqui, sin instalar nada.
       - name: Hay trabajo?
         id: contar
-        if: matrix.carril != 'estructura' && matrix.carril != 'indice'
+        if: matrix.carril != 'estructura' && !startsWith(matrix.carril, 'indice')
         run: python3 scripts/trabajador-externo/externo.py contar
 
       # Carril de indice: Deno (el mismo calculo que el visor).
       - name: Instalar Deno (indice)
-        if: matrix.carril == 'indice'
+        if: startsWith(matrix.carril, 'indice')
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
       - name: Hay trabajo? (indice)
         id: contar_i
-        if: matrix.carril == 'indice'
+        if: startsWith(matrix.carril, 'indice')
         run: deno run -A scripts/trabajador-externo/indice.ts contar
 
       - name: Trabajar (indice)
-        if: matrix.carril == 'indice' && steps.contar_i.outputs.hay == 'true'
+        if: startsWith(matrix.carril, 'indice') && steps.contar_i.outputs.hay == 'true'
         run: deno run -A scripts/trabajador-externo/indice.ts trabajar
 
       # Carril de estructura: Deno (el mismo calculo que las edge functions).
