@@ -550,7 +550,13 @@ export function completarConBase(entradas: EntradaIndice[], base: ArticuloOcr[],
   if (conocidos.length < 3) return entradas;
   const nuevas: EntradaIndice[] = [];
   const vistos = new Set<string>();
-  for (const a of base) {
+  // Por numero, y cada uno que entra cuenta para los siguientes: dos articulos de la
+  // base con paginas cruzadas no entran los dos.
+  const numBase = (a: ArticuloOcr) => {
+    const m = (a.referencia ?? "").trim().match(NUM_ART);
+    return m ? Number(m[1]) : Infinity;
+  };
+  for (const a of [...base].sort((x, y) => numBase(x) - numBase(y))) {
     const m = (a.referencia ?? "").trim().match(NUM_ART);
     if (!m || a.pagina_ini === null || a.pagina_ini < 1 || a.pagina_ini > n) continue;
     const k = clave(m);
@@ -563,6 +569,7 @@ export function completarConBase(entradas: EntradaIndice[], base: ArticuloOcr[],
     if (despues.length && Math.min(...despues) < p) continue;
     if (!antes.length && !despues.length) continue;
     vistos.add(k);
+    conocidos.push({ num, pagina: p });
     const re = new RegExp(`^\\W*art\\S*\\s*\\.?\\s*${num}\\b`, "i");
     const linea = (porPagina[p] ?? []).find((l) => re.test(sinTildes(l.texto)));
     const t = tituloLimpio(a.titulo ?? "");
