@@ -1295,8 +1295,26 @@ def hacer_texto(t: dict):
 
 
 def a_pdf(datos: bytes, url: str) -> bytes | None:
-    """Word (.doc/.docx/.odt/.rtf), HTML o texto a PDF con LibreOffice. None si no se puede."""
+    """Word (.doc/.docx/.odt/.rtf), HTML o texto a PDF con LibreOffice; imagen
+    (JPEG/PNG/TIFF, p. ej. los planos del SIU de La Rioja) con img2pdf, que llega
+    con ocrmypdf. None si no se puede."""
     import shutil
+    if datos[:3] == b"\xff\xd8\xff" or datos[:8] == b"\x89PNG\r\n\x1a\n" or datos[:4] in (b"II*\x00", b"MM\x00*"):
+        try:
+            import img2pdf  # type: ignore
+            pdf = img2pdf.convert(datos)
+        except Exception:
+            i2p = shutil.which("img2pdf")
+            if not i2p:
+                log("   imagen sin img2pdf: no se convierte")
+                return None
+            try:
+                r = subprocess.run([i2p, "-"], input=datos, capture_output=True, timeout=300)
+                pdf = r.stdout
+            except Exception as e:
+                log("   img2pdf no ha podido convertirla:", e)
+                return None
+        return pdf if es_pdf(pdf) and len(pdf) > 1000 else None
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
     if not soffice or len(datos) < 200:
         return None
