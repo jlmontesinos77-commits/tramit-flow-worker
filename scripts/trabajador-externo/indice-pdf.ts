@@ -561,20 +561,33 @@ export function completarConBase(entradas: EntradaIndice[], base: ArticuloOcr[],
   };
   for (const a of [...base].sort((x, y) => numBase(x) - numBase(y))) {
     const m = (a.referencia ?? "").trim().match(NUM_ART);
-    if (!m || a.pagina_ini === null || a.pagina_ini < 1 || a.pagina_ini > n) continue;
+    if (!m) continue;
     const k = clave(m);
     if (tiene.has(k) || vistos.has(k)) continue;
     const num = Number(m[1]);
-    const p = a.pagina_ini - 1;
     const antes = conocidos.filter((c) => c.num < num).map((c) => c.pagina);
     const despues = conocidos.filter((c) => c.num > num).map((c) => c.pagina);
-    if (antes.length && Math.max(...antes) > p) continue;
-    if (despues.length && Math.min(...despues) < p) continue;
     if (!antes.length && !despues.length) continue;
+    const lo = antes.length ? Math.max(...antes) : 0;
+    const hi = despues.length ? Math.min(...despues) : n - 1;
+    if (lo > hi) continue;
+    // 13/12: la pagina sale del propio PDF. Si la base dice una pagina donde no esta
+    // el articulo (otra edicion del documento), se busca su rotulo entre el anterior
+    // y el siguiente que si estan; si no se ve, vale la de la base cuando cuadra.
+    const re = new RegExp(`^\\W*art\\S*\\s*\\.?\\s*${num}\\b`, "i");
+    const enPagina = (q: number) => (porPagina[q] ?? []).find((l) => re.test(sinTildes(l.texto)));
+    const pb = a.pagina_ini !== null && a.pagina_ini >= 1 && a.pagina_ini <= n ? a.pagina_ini - 1 : -1;
+    let p = -1;
+    if (pb >= lo && pb <= hi && enPagina(pb)) p = pb;
+    else for (let q = lo; q <= hi && p < 0; q++) if (enPagina(q)) p = q;
+    if (p < 0) {
+      // no se ve el rotulo (capa de texto mala o escaneado): vale la de la base si cuadra
+      if (!(pb >= lo && pb <= hi)) continue;
+      p = pb;
+    }
     vistos.add(k);
     conocidos.push({ num, pagina: p });
-    const re = new RegExp(`^\\W*art\\S*\\s*\\.?\\s*${num}\\b`, "i");
-    const linea = (porPagina[p] ?? []).find((l) => re.test(sinTildes(l.texto)));
+    const linea = enPagina(p);
     const t = tituloLimpio(a.titulo ?? "");
     nuevas.push({
       clave: `b${p}-${linea ? linea.item : num}`,
