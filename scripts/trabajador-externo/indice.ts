@@ -58,7 +58,9 @@ async function bajar(url: string): Promise<Uint8Array> {
   return b;
 }
 
-async function indexar(d: { documento_id: string; descarga: string; storage_path: string | null }) {
+type ArticuloBase = { referencia: string | null; titulo: string | null; pagina_ini: number | null; orden: number | null };
+
+async function indexar(d: { documento_id: string; descarga: string; storage_path: string | null; articulos?: ArticuloBase[] }) {
   const cuerpo: Record<string, unknown> = { modo: "guardar", documento_id: d.documento_id, storage_path: d.storage_path };
   // deno-lint-ignore no-explicit-any
   let pdf: any = null;
@@ -77,7 +79,9 @@ async function indexar(d: { documento_id: string; descarga: string; storage_path
       }
     }
     const marcadores = await marcadoresDePdf(pdf);
-    const indice = indiceDesdePdf(paginas, marcadores, []);
+    // 12/12: los articulos que la base ya conoce con su pagina (los mismos que usa el
+    // visor) completan el indice cuando el PDF pierde alguno.
+    const indice = indiceDesdePdf(paginas, marcadores, d.articulos ?? []);
     Object.assign(cuerpo, {
       indice_modo: indice.modo, sin_texto: indice.sinTexto, paginas: total,
       entradas: indice.entradas.slice(0, MAX_ENTRADAS),
@@ -112,7 +116,7 @@ async function trabajar() {
   let hechos = 0;
   while (Date.now() < hasta) {
     const r = await puerta({ modo: "tomar", limite: LOTE });
-    const docs = (r.documentos ?? []) as { documento_id: string; descarga: string; storage_path: string | null }[];
+    const docs = (r.documentos ?? []) as { documento_id: string; descarga: string; storage_path: string | null; articulos?: ArticuloBase[] }[];
     if (!docs.length) break;
     for (const d of docs) {
       if (Date.now() > hasta) break;
