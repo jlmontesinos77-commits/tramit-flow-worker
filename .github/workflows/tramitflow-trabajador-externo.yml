@@ -152,6 +152,10 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             poppler-utils qpdf ghostscript ocrmypdf tesseract-ocr tesseract-ocr-spa antiword python3-cryptography
 
+      - name: Instalar LibreOffice (pdfs, 13/12)
+        if: steps.contar.outputs.hay == 'true' && matrix.carril == 'pdfs'
+        run: sudo apt-get install -y -qq --no-install-recommends libreoffice-writer-nogui || true
+
       - name: Trabajar
         if: steps.contar.outputs.hay == 'true'
         run: python3 scripts/trabajador-externo/externo.py trabajar

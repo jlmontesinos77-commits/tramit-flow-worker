@@ -20,7 +20,8 @@ const PUERTA = Deno.env.get("TRAMITFLOW_PUERTA_INDICE") ??
 const CLAVE = Deno.env.get("TRABAJADOR_CLAVE") ?? "";
 const MINUTOS = Number(Deno.env.get("INDICE_MIN") ?? "150");
 const LOTE = Number(Deno.env.get("MAX_INDICE") ?? "20");
-const MAX_BYTES = 120 * 1024 * 1024;
+// 13/12: 16 PDF de 125-176 MB se quedaban sin indice (no estaban rotos). El runner tiene 7 GB.
+const MAX_BYTES = 260 * 1024 * 1024;
 const MAX_ENTRADAS = 6000;
 
 const log = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 19), ...a);

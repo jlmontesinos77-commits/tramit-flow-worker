@@ -1294,6 +1294,46 @@ def hacer_texto(t: dict):
     log("   ->", json.dumps(res, ensure_ascii=False)[:300])
 
 
+def a_pdf(datos: bytes, url: str) -> bytes | None:
+    """Word (.doc/.docx/.odt/.rtf), HTML o texto a PDF con LibreOffice. None si no se puede."""
+    import shutil
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice or len(datos) < 200:
+        return None
+    cab = datos[:4096].lstrip().lower()
+    ruta = urllib.parse.urlsplit(url).path.lower()
+    if cab.startswith(b"pk"):
+        ext = ".odt" if ruta.endswith(".odt") else ".docx"
+    elif cab.startswith(b"\xd0\xcf\x11\xe0"):
+        ext = ".doc"
+    elif cab.startswith(b"{\\rtf"):
+        ext = ".rtf"
+    elif b"<html" in cab or b"<!doctype html" in cab or b"<body" in cab:
+        ext = ".html"
+    else:
+        try:
+            datos[:4096].decode("utf-8")
+            ext = ".txt"
+        except UnicodeDecodeError:
+            return None
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "doc" + ext)
+        with open(f, "wb") as fh:
+            fh.write(datos)
+        try:
+            subprocess.run([soffice, "--headless", "--convert-to", "pdf", "--outdir", d, f],
+                           capture_output=True, timeout=300)
+        except Exception as e:
+            log("   LibreOffice no ha podido convertirlo:", e)
+            return None
+        salida = os.path.join(d, "doc.pdf")
+        if not os.path.exists(salida):
+            return None
+        with open(salida, "rb") as fh:
+            pdf = fh.read()
+    return pdf if es_pdf(pdf) and len(pdf) > 1000 else None
+
+
 def hacer_pdf(p: dict):
     log(f"pdf {p['documento_id']} ({p.get('motivo') or ''})")
     try:
@@ -1310,7 +1350,13 @@ def hacer_pdf(p: dict):
                 log("   es la ficha del documento: se baja el PDF que enlaza", pdf)
                 datos, _, _ = bajar_documento(pdf, robots=True)
         if not es_pdf(datos):
-            raise RuntimeError("la descarga no es un PDF")
+            # 13/12 (Jose): Word, HTML o texto (BOE, BOC, BOJA, LexNavarra...) no es
+            # una fuente muerta: se pasa a PDF con LibreOffice y sigue el camino normal.
+            convertido = a_pdf(datos, p["descarga"])
+            if not convertido:
+                raise RuntimeError("la descarga no es un PDF")
+            log("   no era un PDF: convertido con LibreOffice")
+            datos = convertido
         with tempfile.TemporaryDirectory() as d:
             f, o = os.path.join(d, "in.pdf"), os.path.join(d, "out.pdf")
             with open(f, "wb") as fh:
