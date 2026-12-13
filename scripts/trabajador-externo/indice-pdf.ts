@@ -111,7 +111,7 @@ const NIVEL_ESTRUCTURA: Record<string, number> = {
 };
 
 const ARTICULO =
-  /^(?:ART[IÍ]CULO|Art[ií]culo|ARTICLE|Article|ARTIGO|Artigo|ARTIKULUA|Artikulua|ART\s?\.|Art\s?\.|Art[ºo°]\.?|ARTº|ART(?=\s+\d)|Art(?=\s+\d))\s*(\d+(?:[.\-]\d+)*|[A-Za-zÁÉÍÓÚáéíóú]+)\s*(?:[ºo°ª]\.?)?\s*(bis|ter|qu[aá]ter|quinquies|sexies)?\b\s*(.*)$/;
+  /^(?:ART[IÍ]CULO|Art[ií]culo|ARTICLE|Article|ARTIGO|Artigo|ARTIKULUA|Artikulua|ART\s?\.|Art\s?\.|Art[ºo°]\.?|ARTº|ART(?=\s+\d)|Art(?=\s+\d))\s*(?:\.\s*(?=\d))?(\d+(?:[.\-]\d+)*|[A-Za-zÁÉÍÓÚáéíóú]+)\s*(?:[ºo°ª]\.?)?\s*(bis|ter|qu[aá]ter|quinquies|sexies)?\b\s*(.*)$/;
 
 const OTROS =
   /^(Disposici[oó]n\s+(?:adicional|transitoria|derogatoria|final)\b.*|DISPOSICI[OÓ]N\s+(?:ADICIONAL|TRANSITORIA|DEROGATORIA|FINAL)\b.*|DISPOSICIONES\s+(?:ADICIONALES|TRANSITORIAS|DEROGATORIAS|FINALES)\b.*|Disposiciones\s+(?:adicionales|transitorias|derogatorias|finales)\b.*|Disposici[oó]\s+(?:addicional|transit[oò]ria|derogat[oò]ria|final)\b.*|DISPOSICI[OÓ]\s+(?:ADDICIONAL|TRANSIT[OÒ]RIA|DEROGAT[OÒ]RIA|FINAL)\b.*|ANEXO\b.*|ANNEX\b.*|Anexo\s+[IVXLC\d]+\b.*|Annex\s+[IVXLC\d]+\b.*|PRE[AÁ]MBULO\b.*|PRE[AÀ]MBUL\b.*|Pre[aá]mbulo\s*$|Pre[aà]mbul\s*$|EXPOSICI[OÓ]N DE MOTIVOS\b.*|Exposici[oó]n de motivos\s*$)/;
@@ -263,6 +263,25 @@ function candidato(l: Linea): Candidato | null {
     };
   }
   return null;
+}
+
+// Renglones de sumario con puntos guia y numero de pagina. Si una pagina trae cinco o
+// mas y sus numeros van en orden (son paginas, no importes de una tabla de tarifas),
+// todo lo que hay hasta el ultimo de ellos es sumario, tambien los renglones sin puntos.
+// Devuelve la posicion de ese ultimo renglon, o -1.
+const GUIA_CON_PAGINA = /(?:\.{4,}|…{2,}|_{4,}|·{4,}|(?:\.\s){4,})\s*(\d{1,4})\s*$/;
+function finDeSumario(lineas: Linea[], paginas: number): number {
+  const guias: { i: number; n: number }[] = [];
+  lineas.forEach((l, i) => {
+    const m = l.texto.match(GUIA_CON_PAGINA);
+    if (m) guias.push({ i, n: Number(m[1]) });
+  });
+  if (guias.length < 5) return -1;
+  if (guias.some((g) => g.n > paginas + 20)) return -1;
+  let enOrden = 0;
+  for (let k = 1; k < guias.length; k++) if (guias[k].n >= guias[k - 1].n) enOrden++;
+  if (enOrden < (guias.length - 1) * 0.9) return -1;
+  return guias[guias.length - 1].i;
 }
 
 // Las paginas de sumario: muchas lineas y casi todas encabezados, o muchas con
@@ -578,7 +597,10 @@ function indiceSinAvisos(paginas: PaginaPdf[], marcadores: MarcadorPdf[] = [], o
     r = pulidas.filter((e) => !e.clave.startsWith("g")).length >= 3 ? { ...r, entradas: pulidas } : indicePorPaginas(titulosDePagina(porPagina, pulidas), r.sinTexto);
   }
   // 12/12: articulos que la base ya conoce (con su pagina) y que el PDF no dio.
-  if (r.modo === "articulado") r = { ...r, entradas: completarConBase(r.entradas, ocr, porPagina) };
+  // 13/12 (Jose: «si sobra, se quita; si falta, se inserta»): un articulo que apunta a
+  // una pagina anterior a la de otro de numero menor (la del sumario) se quita y se
+  // busca su rotulo donde le toca, entre el articulo anterior y el siguiente.
+  if (r.modo === "articulado") r = { ...r, entradas: recolocarFueraDeSitio(r.entradas, ocr, porPagina) };
   // 12/12: rotulos repetidos bajo el mismo padre (listas, «Capitulo 6» + «1 Objeto»,
   // la linea del sumario y la del cuerpo, cabeceras sin titulo).
   if (r.modo === "articulado" || r.modo === "apartados") r = { ...r, entradas: limpiarRepetidas(r.entradas) };
@@ -609,6 +631,73 @@ function indiceSinAvisos(paginas: PaginaPdf[], marcadores: MarcadorPdf[] = [], o
   return r;
 }
 
+
+// Articulos fuera de sitio: los que apuntan a una pagina anterior a la de otro de
+// numero menor (la entrada del sumario tomada por encabezado). Solo si son pocos
+// (hasta el 30 %): si son muchos, la numeracion vuelve a empezar y no se toca nada;
+// tampoco si el indice va por partes. Cada uno se busca donde le toca, entre el
+// articulo anterior y el siguiente: si su rotulo esta ahi, la entrada se lleva a esa
+// pagina. Si no aparece, se quita cuando esta delante de todo el articulado (es el
+// sumario); si no, se deja como estaba, con su aviso. Vale tambien para «Art. 2.9».
+const NUM_COMPLETO = /^(?:art[ií]culo|article|artigo|artikulua|art)\s*\.?\s*(\d+(?:[.\-]\d+)*)\s*[ºª°o]?\s*(bis|ter|qu[aá]ter|quinquies|sexies)?/i;
+const SUFIJOS = ["", "bis", "ter", "quater", "quinquies", "sexies"];
+export function recolocarFueraDeSitio(entradas: EntradaIndice[], base: ArticuloOcr[], porPagina: Linea[][]): EntradaIndice[] {
+  if (entradas.some((e) => e.clave.startsWith("g"))) return completarConBase(entradas, base, porPagina);
+  type Art = { e: EntradaIndice; k: number[]; txt: string };
+  const arts: Art[] = [];
+  for (const e of entradas) {
+    const m = e.referencia.trim().match(NUM_COMPLETO);
+    if (!m) continue;
+    const nums = m[1].split(/[.\-]/).filter(Boolean).map(Number);
+    arts.push({ e, k: [...nums, -1, Math.max(0, SUFIJOS.indexOf(sinTildes((m[2] ?? "").toLowerCase())))], txt: m[1] });
+  }
+  // Se compara numero a numero; el -1 cierra el numero («2» < «2 bis» < «2.1»).
+  const menor = (a: number[], b: number[]) => {
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      const x = a[i] ?? -2, y = b[i] ?? -2;
+      if (x !== y) return x < y;
+    }
+    return false;
+  };
+  const malos = arts.filter((a) => arts.some((b) => menor(b.k, a.k) && b.e.pagina > a.e.pagina));
+  if (!malos.length || malos.length > Math.max(1, arts.length * 0.3)) return completarConBase(entradas, base, porPagina);
+  const esMalo = new Set(malos.map((a) => a.e));
+  const sitio: { k: number[]; pagina: number }[] = arts.filter((a) => !esMalo.has(a.e)).map((a) => ({ k: a.k, pagina: a.e.pagina }));
+  if (!sitio.length) return completarConBase(entradas, base, porPagina);
+  const primera = Math.min(...sitio.map((x) => x.pagina));
+  const n = porPagina.length;
+  let res = entradas.filter((e) => !esMalo.has(e));
+  let cambios = 0;
+  for (const a of [...malos].sort((x, y) => (menor(x.k, y.k) ? -1 : 1))) {
+    const antes = sitio.filter((c) => menor(c.k, a.k)).map((c) => c.pagina);
+    const despues = sitio.filter((c) => menor(a.k, c.k)).map((c) => c.pagina);
+    const lo = antes.length ? Math.max(...antes) : primera;
+    const hi = despues.length ? Math.min(...despues) : n - 1;
+    const re = new RegExp(`^\\W*art\\S*\\s*\\.?\\s*${a.txt.replace(/[.\-]/g, "[.\\-]")}(?![.\\-]?\\d)`, "i");
+    let linea: Linea | undefined;
+    for (let q = lo; q <= hi && !linea; q++) {
+      linea = (porPagina[q] ?? []).find((l) => re.test(sinTildes(l.texto)) && !SUMARIO.test(l.texto) && !PUNTOS_GUIA.test(l.texto) && candidato(l)?.tipo === "articulo");
+    }
+    if (linea) {
+      const c = candidato(linea) as Candidato;
+      const nueva: EntradaIndice = { ...a.e, clave: `r${linea.pagina}-${linea.item}`, pagina: linea.pagina, item: linea.item, titulo: c.titulo || a.e.titulo.replace(/[\s.]*\d{1,4}\s*$/, "") };
+      let pos = res.findIndex((e) => e.pagina > nueva.pagina || (e.pagina === nueva.pagina && e.item > nueva.item));
+      if (pos < 0) pos = res.length;
+      res = [...res.slice(0, pos), nueva, ...res.slice(pos)];
+      sitio.push({ k: a.k, pagina: nueva.pagina });
+      cambios++;
+    } else if (a.e.pagina < primera) {
+      cambios++; // delante de todo el articulado: era el sumario
+    } else {
+      // no se sabe: vuelve a su sitio de antes
+      const orden = entradas.indexOf(a.e);
+      let pos = res.findIndex((e) => entradas.indexOf(e) > orden && !e.clave.startsWith("r"));
+      if (pos < 0) pos = res.length;
+      res = [...res.slice(0, pos), a.e, ...res.slice(pos)];
+    }
+  }
+  return completarConBase(cambios ? res : entradas, base, porPagina);
+}
 
 // 12/12 (Jose: «que no pase más»). El indice se saca del PDF, pero el PDF pierde
 // articulos (capa de OCR mala, «Art 51.» sin punto, el filtro de secuencia): en el
@@ -960,11 +1049,15 @@ function indiceDelTexto(porPagina: Linea[][], sinTexto: boolean): IndicePdf {
   const cands: Candidato[] = [];
   porPagina.forEach((lineas) => {
     const deLaPagina: Candidato[] = [];
-    for (const l of lineas) {
-      if (SUMARIO.test(l.texto)) continue;
+    const corte = finDeSumario(lineas, n);
+    lineas.forEach((l, i) => {
+      if (SUMARIO.test(l.texto)) return;
+      // 13/12: entrada de sumario partida en dos renglones («Articulo 20.- … por el» y
+      // debajo «Ayuntamiento …… 30»): el primero no lleva puntos y pasaba por encabezado.
+      if (i < corte) return;
       const c = candidato(l);
       if (c) deLaPagina.push(c);
-    }
+    });
     if (esPaginaSumario(lineas, deLaPagina)) return;
     cands.push(...deLaPagina);
   });
