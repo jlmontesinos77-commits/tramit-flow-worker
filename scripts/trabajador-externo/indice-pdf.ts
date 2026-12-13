@@ -639,13 +639,47 @@ function indiceSinAvisos(paginas: PaginaPdf[], marcadores: MarcadorPdf[] = [], o
 //  2. un grupo sin texto propio («[Disposiciones adicionales]» del BOE, «Parte 2»)
 //     va adonde va su primera entrada.
 // Lo que no se encuentra (firma, preambulo, capa de texto mala) sigue yendo a su pagina.
+const normE = (t: string) => sinTildes(t.toLowerCase()).replace(/[^a-z0-9]+/g, " ").trim();
 const FIRMA = /^(?:Dad[oa]\s+en\s+|En\s+)?[A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚáéíóúñ' ]{2,40},\s*(?:a\s+|el\s+)?\d{1,2}\s+de\s+[a-záéíóú]+\s+de\s+\d{4}/;
 export function situarEnSuRotulo(entradasIn: EntradaIndice[], porPagina: Linea[][]): EntradaIndice[] {
   if (!entradasIn.some((e) => e.item < 0)) return entradasIn;
   const res = entradasIn.map((e) => ({ ...e }));
+  const recolocadas = new Set<number>();
   for (let i = 0; i < res.length; i++) {
     const e = res[i];
-    if (e.item >= 0 || e.clave.startsWith("b")) continue;
+    if (e.item < 0 && e.clave.startsWith("b")) {
+      // Articulo que la base conoce y cuyo rotulo no se ve en un renglon: la capa
+      // del OCR lo parte en dos, «Articulo» y debajo «67.-».
+      const m = normE(e.referencia).match(/^art[a-z]* (\d+(?: \d+)*)((?: (?:bis|ter|quater))?)$/);
+      if (m) {
+        let tras = -1, antes = Infinity;
+        // Entre el articulo anterior y el siguiente de la misma pagina (los titulos y
+        // capitulos no valen de tope: la entrada sin sitio va delante de ellos).
+        const esArticulo = (x: EntradaIndice) => x.item >= 0 && /^art/.test(normE(x.referencia));
+        for (let j = i - 1; j >= 0 && res[j].pagina === e.pagina; j--) if (esArticulo(res[j])) { tras = res[j].item; break; }
+        for (let j = i + 1; j < res.length && res[j].pagina === e.pagina; j++) if (esArticulo(res[j])) { antes = res[j].item; break; }
+        const ls = (porPagina[e.pagina] ?? []).filter((l) => l.item > tras && l.item < antes);
+        const num = new RegExp(`^${m[1]}${m[2]}( |$)${m[2] ? "" : "(?!bis|ter|quater)"}`);
+        const nE = ls.map((l) => normE(l.texto));
+        const esArt = (x: number) => /^art(?:iculo|icle|igo)?$/.test(nE[x]);
+        const cerca = (x: number, f: (y: number) => boolean) => [x + 1, x - 1, x + 2].some((y) => y >= 0 && y < ls.length && f(y));
+        // «Articulo» y, al lado, su numero suelto.
+        let q = nE.findIndex((_, x) => esArt(x) && cerca(x, (y) => num.test(nE[y])));
+        // «Articulo 5 0 .»: las cifras separadas.
+        if (q < 0 && !m[2]) {
+          const junto = new RegExp(`^art(?:iculo|icle|igo)?${m[1].replace(/ /g, "")}(?!\\d)`);
+          q = ls.findIndex((l) => junto.test(sinTildes(l.texto.toLowerCase()).replace(/[^a-z0-9]/g, "")));
+        }
+        // Numero mal leido («Art. A Vigencia»): el renglon de articulo que lleva su titulo.
+        const tit = normE(e.titulo).slice(0, 18);
+        if (q < 0 && tit.length >= 8) {
+          q = nE.findIndex((x, y) => /^art/.test(x) && (x.includes(tit) || (esArt(y) && cerca(y, (z) => nE[z].startsWith(tit)))));
+        }
+        if (q >= 0) { e.item = ls[q].item; recolocadas.add(e.pagina); }
+      }
+      continue;
+    }
+    if (e.item >= 0) continue;
     if (e.referencia === "[Firma]") {
       // «Madrid, 13 de febrero de 2025.–La Ministra…», despues de la ultima disposicion.
       let tras = -1;
@@ -662,6 +696,16 @@ export function situarEnSuRotulo(entradasIn: EntradaIndice[], porPagina: Linea[]
     for (let j = i + 1; j < res.length && res[j].pagina === e.pagina; j++) if (res[j].item >= 0) { hasta = res[j].item; break; }
     if (hasta < desde) continue;
     e.item = lineaDelTitulo(porPagina[e.pagina] ?? [], texto, Math.max(0, desde), hasta);
+  }
+  // Las que acaban de encontrar su renglon se ordenan con las demas de su pagina.
+  for (let i = 0; i < res.length; ) {
+    let j = i;
+    while (j < res.length && res[j].pagina === res[i].pagina) j++;
+    const tramo = res.slice(i, j);
+    if (recolocadas.has(res[i].pagina) && !tramo.some((x) => x.clave.startsWith("g") || x.referencia.startsWith("["))) {
+      tramo.map((x, q) => ({ x, q })).sort((a, b) => (a.x.item < 0 || b.x.item < 0 ? a.q - b.q : a.x.item - b.x.item || a.q - b.q)).forEach((o, q) => { res[i + q] = o.x; });
+    }
+    i = j;
   }
   for (let i = res.length - 2; i >= 0; i--) {
     const e = res[i], hijo = res[i + 1];
@@ -1346,7 +1390,6 @@ function lineaDelTitulo(todas: Linea[], titulo: string, desde = -1, hasta = Infi
   const norm = (t: string) => sinTildes(t.toLowerCase()).replace(/[^a-z0-9]/g, "");
   // Con espacios, para saber donde acaba una palabra: «CAPITULO XXXI» no es el
   // principio de «CAPITULO XXXIII».
-  const normE = (t: string) => sinTildes(t.toLowerCase()).replace(/[^a-z0-9]+/g, " ").trim();
   const k = norm(titulo).slice(0, 40);
   if (k.length < 4) return -1;
   const kE = normE(titulo);
