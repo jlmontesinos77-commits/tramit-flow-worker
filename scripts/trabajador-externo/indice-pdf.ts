@@ -525,8 +525,18 @@ export function avisosDelIndice(r: IndicePdf, base: ArticuloOcr[]): string[] {
   let vistos = new Map<string, number>();
   let ultimo = -1;
   const pila: EntradaIndice[] = [];
+  // fuera de sitio: articulo que apunta a una pagina anterior a la de otro de numero
+  // menor (p. ej. el sumario: «Articulo 18» en la pag. 2 y «Articulo 1» en la 7).
+  // Por tramos; si salen muchos es que la numeracion vuelve a empezar y no se cuenta.
+  let tramo: { n: number; p: number }[] = [];
+  let fueraDeSitio = 0;
+  const cerrarTramo = () => {
+    const malos = tramo.filter((a) => tramo.some((b) => b.n < a.n && b.p > a.p)).length;
+    if (malos && malos <= Math.max(1, tramo.length * 0.3)) fueraDeSitio += malos;
+    tramo = [];
+  };
   for (const e of r.entradas) {
-    if (e.clave.startsWith("g")) { vistos = new Map(); ultimo = -1; pila.length = 0; continue; }
+    if (e.clave.startsWith("g")) { vistos = new Map(); ultimo = -1; pila.length = 0; cerrarTramo(); continue; }
     while (pila.length && pila[pila.length - 1].nivel >= e.nivel) pila.pop();
     const ref = sinTildes(e.referencia.toLowerCase()).replace(/\s+/g, " ").trim();
     if (ref && r.modo !== "paginas") {
@@ -541,8 +551,13 @@ export function avisosDelIndice(r: IndicePdf, base: ArticuloOcr[]): string[] {
       const n = Number(m[1]);
       if (ultimo >= 0 && n < ultimo && n !== 1) atras++;
       ultimo = n;
+      tramo.push({ n, p: e.pagina });
     }
   }
+  cerrarTramo();
+  if (fueraDeSitio) avisos.push(fueraDeSitio === 1
+    ? "Un artículo del índice lleva a una página que no es la suya (seguramente la del sumario)."
+    : `${fueraDeSitio} artículos del índice llevan a una página que no es la suya (seguramente la del sumario).`);
   if (repetidas) avisos.push(repetidas === 1
     ? "Una referencia sale dos veces en el índice: el documento la repite o se leyó dos veces."
     : `${repetidas} referencias salen repetidas en el índice: el documento las repite o se leyeron dos veces.`);
