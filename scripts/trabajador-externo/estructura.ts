@@ -1118,7 +1118,9 @@ async function puerta(cuerpo: Record<string, unknown>): Promise<Record<string, u
       const r = await fetch(PUERTA, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-trabajador-clave": CLAVE },
-        body: JSON.stringify(cuerpo),
+        // El texto de algunos PDF trae el caracter nulo y la base lo rechaza
+        // («unsupported Unicode escape sequence»): se quita antes de enviar.
+        body: JSON.stringify(cuerpo).replace(/(?<!\\)((?:\\\\)*)\\u0000/g, "$1"),
         signal: AbortSignal.timeout(180000),
       });
       const txt = await r.text();
