@@ -697,6 +697,58 @@ export function situarEnSuRotulo(entradasIn: EntradaIndice[], porPagina: Linea[]
     if (hasta < desde) continue;
     e.item = lineaDelTitulo(porPagina[e.pagina] ?? [], texto, Math.max(0, desde), hasta);
   }
+  // 13/12 (Jose: «¿hay forma de inferirlo?»). Articulos de la base que siguen sin
+  // renglon porque el OCR leyo mal el numero («Art. 3492,-» por 349, «Articu:zwu 64»
+  // por 60): entre el articulo anterior y el siguiente ya situados de su pagina se
+  // miran los renglones que empiezan por «Art…» y no son de nadie. Si hay tantos como
+  // articulos faltan, se reparten en orden; si no, cada uno va al unico renglon cuyas
+  // cifras se parecen a las suyas (las mismas con una de mas, de menos o cambiada).
+  const cifras = (t: string) => (sinTildes(t).slice(0, 22).match(/\d/g) ?? []).join("");
+  const parecidas = (a: string, b: string): boolean => {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    if (Math.abs(a.length - b.length) > 1) return false;
+    if (a.length === b.length) { let d = 0; for (let x = 0; x < a.length; x++) if (a[x] !== b[x]) d++; return d === 1 && a.length >= 2; }
+    const [l, c] = a.length > b.length ? [a, b] : [b, a];
+    for (let x = 0; x < l.length; x++) if (l.slice(0, x) + l.slice(x + 1) === c) return true;
+    return false;
+  };
+  for (let i = 0; i < res.length; i++) {
+    if (!(res[i].item < 0 && res[i].clave.startsWith("b"))) continue;
+    const pag = res[i].pagina;
+    let ini = i; while (ini > 0 && res[ini - 1].pagina === pag) ini--;
+    let fin = i; while (fin + 1 < res.length && res[fin + 1].pagina === pag) fin++;
+    const usados = new Set(res.slice(ini, fin + 1).filter((x) => x.item >= 0).map((x) => x.item));
+    const esArt = (x: EntradaIndice) => /^art/.test(normE(x.referencia));
+    // tramos de articulos sin sitio seguidos (sin otro articulo situado en medio)
+    let j = ini;
+    while (j <= fin) {
+      if (!(res[j].item < 0 && res[j].clave.startsWith("b") && esArt(res[j]))) { j++; continue; }
+      const grupo: EntradaIndice[] = [];
+      let k = j;
+      for (; k <= fin; k++) {
+        if (res[k].item < 0 && res[k].clave.startsWith("b") && esArt(res[k])) grupo.push(res[k]);
+        else if (esArt(res[k]) && res[k].item >= 0) break;
+      }
+      let tras = -1, antes = Infinity;
+      for (let q = j - 1; q >= ini; q--) if (esArt(res[q]) && res[q].item >= 0) { tras = res[q].item; break; }
+      if (k <= fin) antes = res[k].item;
+      const libres = (porPagina[pag] ?? []).filter((l) => l.item > tras && l.item < antes && !usados.has(l.item) && /^A[Rr][Tt]/.test(l.texto.trim()) && !/^art(?:iculos|s)\b/.test(normE(l.texto)));
+      if (libres.length === grupo.length) {
+        grupo.forEach((g, x) => { g.item = libres[x].item; });
+        recolocadas.add(pag);
+      } else if (libres.length) {
+        const tomados = new Set<number>();
+        for (const g of grupo) {
+          const n = (g.referencia.match(/\d/g) ?? []).join("");
+          const c = libres.filter((l) => !tomados.has(l.item) && parecidas(cifras(l.texto), n));
+          if (c.length === 1) { g.item = c[0].item; tomados.add(c[0].item); recolocadas.add(pag); }
+        }
+      }
+      j = Math.max(k, j + 1);
+    }
+    i = fin;
+  }
   // Las que acaban de encontrar su renglon se ordenan con las demas de su pagina.
   for (let i = 0; i < res.length; ) {
     let j = i;
