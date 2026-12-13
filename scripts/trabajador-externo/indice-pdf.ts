@@ -628,7 +628,48 @@ function indiceSinAvisos(paginas: PaginaPdf[], marcadores: MarcadorPdf[] = [], o
     }
     return indicePorPaginas(sinCabeceras(candidatas), true);
   }
+  if (r.modo === "marcadores" || r.modo === "articulado" || r.modo === "apartados") r = { ...r, entradas: situarEnSuRotulo(r.entradas, porPagina) };
   return r;
+}
+
+// 13/12 (Jose: «que todos los links lleven a su destino»). Entradas que saben su
+// pagina pero no su renglon (el salto iba al principio de la pagina):
+//  1. se busca su rotulo en la pagina, entre la entrada anterior y la siguiente que
+//     ya tienen sitio (rotulo en dos renglones, «CAPITULO II» / «Aspectos generales»);
+//  2. un grupo sin texto propio («[Disposiciones adicionales]» del BOE, «Parte 2»)
+//     va adonde va su primera entrada.
+// Lo que no se encuentra (firma, preambulo, capa de texto mala) sigue yendo a su pagina.
+const FIRMA = /^(?:Dad[oa]\s+en\s+|En\s+)?[A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚáéíóúñ' ]{2,40},\s*(?:a\s+|el\s+)?\d{1,2}\s+de\s+[a-záéíóú]+\s+de\s+\d{4}/;
+export function situarEnSuRotulo(entradasIn: EntradaIndice[], porPagina: Linea[][]): EntradaIndice[] {
+  if (!entradasIn.some((e) => e.item < 0)) return entradasIn;
+  const res = entradasIn.map((e) => ({ ...e }));
+  for (let i = 0; i < res.length; i++) {
+    const e = res[i];
+    if (e.item >= 0 || e.clave.startsWith("b")) continue;
+    if (e.referencia === "[Firma]") {
+      // «Madrid, 13 de febrero de 2025.–La Ministra…», despues de la ultima disposicion.
+      let tras = -1;
+      for (let j = i - 1; j >= 0 && res[j].pagina === e.pagina; j--) if (res[j].item >= 0) { tras = res[j].item; break; }
+      const l = (porPagina[e.pagina] ?? []).find((x) => x.item > tras && FIRMA.test(x.texto));
+      if (l) e.item = l.item;
+      continue;
+    }
+    if (e.referencia.startsWith("[")) continue;
+    const texto = e.clave.startsWith("g") ? e.titulo : `${e.referencia} ${e.titulo}`.trim();
+    if (!texto) continue;
+    let desde = -1, hasta = Infinity;
+    for (let j = i - 1; j >= 0 && res[j].pagina === e.pagina; j--) if (res[j].item >= 0) { desde = res[j].item; break; }
+    for (let j = i + 1; j < res.length && res[j].pagina === e.pagina; j++) if (res[j].item >= 0) { hasta = res[j].item; break; }
+    if (hasta < desde) continue;
+    e.item = lineaDelTitulo(porPagina[e.pagina] ?? [], texto, Math.max(0, desde), hasta);
+  }
+  for (let i = res.length - 2; i >= 0; i--) {
+    const e = res[i], hijo = res[i + 1];
+    if (e.item >= 0 || hijo.item < 0 || hijo.nivel <= e.nivel) continue;
+    if (hijo.pagina === e.pagina) e.item = hijo.item;
+    else if (e.referencia.startsWith("[") && hijo.pagina > e.pagina) { e.pagina = hijo.pagina; e.item = hijo.item; }
+  }
+  return res;
 }
 
 
@@ -972,6 +1013,11 @@ const MARCADOR_PARTES = new RegExp(
 export function partirMarcador(t: string): { referencia: string; titulo: string } {
   const s = t.replace(/\s+/g, " ").trim();
   const m = s.match(MARCADOR_PARTES);
+  // «1. Capitulo 1 «Conceptos generales»»: el numero de delante repite el del rotulo.
+  if (m && /^\d+$/.test(m[1])) {
+    const r = m[2].match(/^(?:cap[ií]tulo|t[ií]tulo|secci[oó]n|anexo|art[ií]culo)\s+(\d+)\b/i);
+    if (r && r[1] === m[1]) return partirMarcador(m[2]);
+  }
   if (m && m[1].length <= 45) return { referencia: m[1].replace(/[.:]$/, ""), titulo: m[2].replace(/[.:]$/, "").slice(0, 160) };
   // Sin numero: si es corto va tal cual; si es largo, es un titulo sin referencia.
   return s.length <= 60 ? { referencia: s.replace(/(?<=[a-záéíóúñ])[.:]$/, ""), titulo: "" } : { referencia: "", titulo: s.slice(0, 160) };
@@ -1289,11 +1335,54 @@ function sumarioProbable(arts: Candidato[], pagina: number): boolean {
   return arts.filter((a) => a.pagina === pagina).length >= 5;
 }
 
-function lineaDelTitulo(lineas: Linea[], titulo: string): number {
-  const k = sinTildes(titulo.toLowerCase()).replace(/[^a-z0-9]/g, "").slice(0, 24);
+// Donde esta en la pagina el encabezado de un marcador. 13/12: en el BOE (y en casi
+// todo PDF con marcadores) el capitulo va en dos renglones («CAPÍTULO II» y debajo
+// «Aspectos generales») y el marcador los trae juntos: no casaba con ninguno y el
+// salto iba al principio de la pagina (7.782 de 12.447 capitulos, titulos y secciones
+// del corpus). Ahora se prueba el renglon solo, el renglon con los siguientes y, si
+// el titulo del marcador no es el del texto, el renglon que es justo el rotulo.
+function lineaDelTitulo(todas: Linea[], titulo: string, desde = -1, hasta = Infinity): number {
+  const lineas = desde < 0 && hasta === Infinity ? todas : todas.filter((l) => l.item >= desde && l.item <= hasta);
+  const norm = (t: string) => sinTildes(t.toLowerCase()).replace(/[^a-z0-9]/g, "");
+  // Con espacios, para saber donde acaba una palabra: «CAPITULO XXXI» no es el
+  // principio de «CAPITULO XXXIII».
+  const normE = (t: string) => sinTildes(t.toLowerCase()).replace(/[^a-z0-9]+/g, " ").trim();
+  const k = norm(titulo).slice(0, 40);
   if (k.length < 4) return -1;
-  const l = lineas.find((x) => sinTildes(x.texto.toLowerCase()).replace(/[^a-z0-9]/g, "").startsWith(k.slice(0, 12)));
-  return l ? l.item : -1;
+  const kE = normE(titulo);
+  const ns = lineas.map((x) => norm(x.texto));
+  const nsE = lineas.map((x) => normE(x.texto));
+  // 1. El rotulo entero («Disposicion final segunda» no es la «primera», que empieza
+  //    igual), o el renglon que es el principio del rotulo hasta el final de una palabra.
+  let i = ns.findIndex((x, q) => x.startsWith(k) || (x.length >= 8 && (kE === nsE[q] || kE.startsWith(nsE[q] + " "))));
+  if (i >= 0) return lineas[i].item;
+  // 2. El rotulo en varios renglones («CAPITULO II» y debajo «Aspectos generales»).
+  for (i = 0; i < ns.length; i++) {
+    let acc = ns[i];
+    if (acc.length < 3 || !k.startsWith(acc)) continue;
+    for (let j = i + 1; j < Math.min(ns.length, i + 4); j++) {
+      acc += ns[j];
+      if (acc.length >= k.length) { if (acc.startsWith(k)) return lineas[i].item; break; }
+      if (!k.startsWith(acc)) break;
+    }
+  }
+  // 3. El titulo del marcador no coincide con el del texto: vale el renglon que
+  //    empieza por su referencia entera («Disposicion adicional decimotercera»).
+  const refE = normE(partirMarcador(titulo).referencia);
+  const art = refE.match(/^art[a-z]* (\d+(?: \d+)*(?: (?:bis|ter|quater))?)$/);
+  if (art) {
+    // «Art. 13» del marcador y «Articulo 13.-» en el texto.
+    const re = new RegExp(`^art[a-z]* ${art[1]}( |$)(?!bis|ter|quater)`);
+    i = nsE.findIndex((x) => re.test(x));
+    return i >= 0 ? lineas[i].item : -1;
+  }
+  if (/[a-z]{3}/.test(refE) && refE.length >= 6) {
+    i = nsE.findIndex((x) => x === refE || x.startsWith(refE + " "));
+    return i >= 0 ? lineas[i].item : -1;
+  }
+  const k12 = k.slice(0, 12);
+  i = ns.findIndex((x) => x.startsWith(k12));
+  return i >= 0 ? lineas[i].item : -1;
 }
 
 // Marcadores de pdf.js (getOutline) a una lista plana con su pagina.
