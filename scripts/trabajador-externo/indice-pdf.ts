@@ -55,6 +55,9 @@ export type IndicePdf = {
   modo: "marcadores" | "articulado" | "apartados" | "ocr" | "paginas";
   entradas: EntradaIndice[];
   sinTexto: boolean;
+  // 13/12 (Jose: «los que tengan algún fallo, que lo digan con una nota»): fallos
+  // conocidos del indice de este documento, en frases para el lector del visor.
+  avisos?: string[];
 };
 
 type Linea = { texto: string; pagina: number; item: number };
@@ -487,6 +490,71 @@ function aEntrada(c: Candidato, estructural: boolean): EntradaIndice {
 export type ArticuloOcr = { referencia: string | null; titulo: string | null; pagina_ini: number | null; orden: number | null };
 
 export function indiceDesdePdf(paginas: PaginaPdf[], marcadores: MarcadorPdf[] = [], ocr: ArticuloOcr[] = []): IndicePdf {
+  const r = indiceSinAvisos(paginas, marcadores, ocr);
+  const avisos = avisosDelIndice(r, ocr);
+  return avisos.length ? { ...r, avisos } : r;
+}
+
+// 13/12 (Jose: «los que tengan algún fallo, que lo digan con una nota»). Lo que el
+// indice sabe que no ha salido bien, dicho en una frase:
+//  - articulos que la base conoce y el indice no localiza en el PDF;
+//  - el mismo rotulo dos o mas veces bajo el mismo padre;
+//  - articulos que van hacia atras sin que la numeracion vuelva a empezar;
+//  - titulos ilegibles (capa de texto o OCR malo);
+//  - norma con articulado en la base cuyo indice va por paginas.
+const NUM_REF = /^(?:art[ií]culo|article|artigo|artikulua|art)\s*\.?\s*(\d+)/i;
+export function avisosDelIndice(r: IndicePdf, base: ArticuloOcr[]): string[] {
+  const avisos: string[] = [];
+  const nums = (lista: (string | null)[]) => new Set(lista.map((t) => (t ?? "").trim().match(NUM_REF)).filter(Boolean).map((m) => Number((m as RegExpMatchArray)[1])));
+  const deBase = nums(base.map((a) => a.referencia));
+  const enIndice = nums(r.entradas.map((e) => e.referencia));
+  if (r.modo === "paginas") {
+    if (deBase.size >= 3) avisos.push(`La norma tiene ${deBase.size} artículos, pero en este PDF no se pueden localizar: el índice va por páginas.`);
+  } else if (deBase.size >= 3 && enIndice.size >= 3) {
+    const faltan = [...deBase].filter((n) => !enIndice.has(n)).sort((a, b) => a - b);
+    if (faltan.length) {
+      const ej = faltan.slice(0, 5).join(", ") + (faltan.length > 5 ? "…" : "");
+      avisos.push(faltan.length === 1
+        ? `El artículo ${ej}, registrado en esta norma, no se localiza en el PDF y falta en el índice.`
+        : `${faltan.length} artículos registrados en esta norma no se localizan en el PDF y faltan en el índice (${ej}).`);
+    }
+  }
+  // repetidas bajo el mismo padre y orden de los articulos, por tramos (cada parte «g…» empieza de nuevo)
+  let repetidas = 0;
+  let atras = 0;
+  let vistos = new Map<string, number>();
+  let ultimo = -1;
+  const pila: EntradaIndice[] = [];
+  for (const e of r.entradas) {
+    if (e.clave.startsWith("g")) { vistos = new Map(); ultimo = -1; pila.length = 0; continue; }
+    while (pila.length && pila[pila.length - 1].nivel >= e.nivel) pila.pop();
+    const ref = sinTildes(e.referencia.toLowerCase()).replace(/\s+/g, " ").trim();
+    if (ref && r.modo !== "paginas") {
+      const k = `${pila.length ? pila[pila.length - 1].clave : ""}|${e.nivel}|${ref}`;
+      const n = (vistos.get(k) ?? 0) + 1;
+      vistos.set(k, n);
+      if (n === 2) repetidas++;
+    }
+    pila.push(e);
+    const m = e.referencia.trim().match(NUM_REF);
+    if (m) {
+      const n = Number(m[1]);
+      if (ultimo >= 0 && n < ultimo && n !== 1) atras++;
+      ultimo = n;
+    }
+  }
+  if (repetidas) avisos.push(repetidas === 1
+    ? "Una referencia sale dos veces en el índice: el documento la repite o se leyó dos veces."
+    : `${repetidas} referencias salen repetidas en el índice: el documento las repite o se leyeron dos veces.`);
+  if (atras) avisos.push(atras === 1
+    ? "Un artículo no sigue el orden de la numeración: revisa su posición en el documento."
+    : `${atras} artículos no siguen el orden de la numeración: revisa su posición en el documento.`);
+  const ilegibles = r.entradas.filter((e) => e.titulo.trim().length >= 6 && !legible(e.titulo)).length;
+  if (ilegibles && ilegibles >= Math.max(2, r.entradas.length * 0.05)) avisos.push(`${ilegibles} títulos del índice se leen mal (capa de texto o escaneo de mala calidad).`);
+  return avisos;
+}
+
+function indiceSinAvisos(paginas: PaginaPdf[], marcadores: MarcadorPdf[] = [], ocr: ArticuloOcr[] = []): IndicePdf {
   const porPagina = paginas.map((p, i) => lineasDePagina(p, i));
   let r = indiceSoloPdf(porPagina, marcadores);
   if (r.modo !== "paginas") {
