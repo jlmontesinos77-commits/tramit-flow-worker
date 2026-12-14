@@ -588,9 +588,15 @@ export function avisosDelIndice(r: IndicePdf, base: ArticuloOcr[]): string[] {
   return avisos;
 }
 
+const ETIQUETA_PDF = /^(?:bookmark\s*\d*|table|tbody|thead|tfoot|tr|td|th|p|span|figure|l|li|lbl|lbody|sect|part|div|document|toc|toci|link|h[1-6]?|annot|form|note|reference|caption|blockquote|nonstruct|private|artifact)$/i;
+
 function indiceSinAvisos(paginas: PaginaPdf[], marcadores: MarcadorPdf[] = [], ocr: ArticuloOcr[] = []): IndicePdf {
   const porPagina = paginas.map((p, i) => lineasDePagina(p, i));
-  let r = indiceSoloPdf(porPagina, marcadores);
+  // 14/12: marcadores que no son rotulos sino etiquetas internas del PDF («Table»,
+  // «TR», «bookmark12»): no dicen nada y no llevan a ningun renglon. Se quitan; si no
+  // queda indice de marcadores, sale del texto como en cualquier PDF sin ellos.
+  const utiles = marcadores.filter((m) => !ETIQUETA_PDF.test((m.titulo ?? "").trim()));
+  let r = indiceSoloPdf(porPagina, utiles.length === marcadores.length ? marcadores : utiles);
   if (r.modo !== "paginas") {
     // Numeracion que vuelve a empezar: cada tramo bajo su parte; listas fuera.
     const pulidas = agruparPartes(r.entradas, (p, item) => rotuloEncima(porPagina[p] ?? [], item));
@@ -641,9 +647,47 @@ function indiceSinAvisos(paginas: PaginaPdf[], marcadores: MarcadorPdf[] = [], o
 // Lo que no se encuentra (firma, preambulo, capa de texto mala) sigue yendo a su pagina.
 const normE = (t: string) => sinTildes(t.toLowerCase()).replace(/[^a-z0-9]+/g, " ").trim();
 const FIRMA = /^(?:Dad[oa]\s+en\s+|En\s+)?[A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚáéíóúñ' ]{2,40},\s*(?:a\s+|el\s+)?\d{1,2}\s+de\s+[a-záéíóú]+\s+de\s+\d{4}/;
+// 14/12: marcadores que apuntan todos a una pagina que no es la suya (un PDF que es
+// un trozo de otro mayor y conserva los marcadores del original, corridos unas
+// paginas). Si la mayoria de los rotulos no esta en su pagina pero aparecen, en orden,
+// unas paginas mas alla y siempre con el mismo desfase, se llevan a donde estan.
+const SUMARIO_LINEA = /(?:\.\s?){4,}\s*\d+\s*$/;
+function paginasDesplazadas(res: EntradaIndice[], porPagina: Linea[][]): void {
+  const est = res.filter((e) => e.clave.startsWith("m") && /^(?:art|cap|tit|sec|disposi|anex|annex)/.test(normE(e.referencia)));
+  if (est.length < 5) return;
+  const texto = (e: EntradaIndice) => `${e.referencia} ${e.titulo}`.trim();
+  const fuera = est.filter((e) => e.item < 0 && lineaDelTitulo(porPagina[e.pagina] ?? [], texto(e)) < 0);
+  if (fuera.length < est.length * 0.6) return;
+  const limpias = porPagina.map((ls) => ls.filter((l) => !SUMARIO_LINEA.test(l.texto)));
+  const halladas = new Map<EntradaIndice, { pagina: number; item: number }>();
+  let p = 0, it = -1;
+  for (const e of est) {
+    const fin = halladas.size ? Math.min(limpias.length, p + 40) : limpias.length;
+    for (let q = p; q < fin; q++) {
+      const ls = q === p ? limpias[q].filter((l) => l.item > it) : limpias[q];
+      const item = lineaDelTitulo(ls, texto(e));
+      if (item >= 0) { halladas.set(e, { pagina: q, item }); p = q; it = item; break; }
+    }
+  }
+  // (vale con la mitad: el trozo puede traer marcadores de capitulos que no contiene)
+  if (halladas.size < Math.max(5, est.length * 0.5)) return;
+  const cuenta = new Map<number, number>();
+  for (const [e, h] of halladas) cuenta.set(h.pagina - e.pagina, (cuenta.get(h.pagina - e.pagina) ?? 0) + 1);
+  const [desfase, veces] = [...cuenta].sort((a, b) => b[1] - a[1])[0];
+  if (desfase === 0 || veces < halladas.size * 0.8) return;
+  // Solo los rotulos de estructura: las demas entradas (portadas, nombres de
+  // archivo) se quedan donde estaban.
+  for (const e of est) {
+    const h = halladas.get(e);
+    if (h) { e.pagina = h.pagina; e.item = h.item; }
+    else if (e.pagina + desfase >= 0 && e.pagina + desfase < porPagina.length) { e.pagina += desfase; e.item = -1; }
+  }
+}
+
 export function situarEnSuRotulo(entradasIn: EntradaIndice[], porPagina: Linea[][]): EntradaIndice[] {
   if (!entradasIn.some((e) => e.item < 0)) return entradasIn;
   const res = entradasIn.map((e) => ({ ...e }));
+  paginasDesplazadas(res, porPagina);
   const recolocadas = new Set<number>();
   for (let i = 0; i < res.length; i++) {
     const e = res[i];
@@ -696,6 +740,19 @@ export function situarEnSuRotulo(entradasIn: EntradaIndice[], porPagina: Linea[]
     for (let j = i + 1; j < res.length && res[j].pagina === e.pagina; j++) if (res[j].item >= 0) { hasta = res[j].item; break; }
     if (hasta < desde) continue;
     e.item = lineaDelTitulo(porPagina[e.pagina] ?? [], texto, Math.max(0, desde), hasta);
+    if (e.item < 0 && e.titulo && e.referencia && !e.clave.startsWith("g")) {
+      // 14/12: el texto no lleva la referencia del marcador. «Art. 6.1 Vigencia» es
+      // «6.1. Vigencia» en el PDF, o solo «Vigencia» cuando «Article 1.» es numeracion
+      // automatica que no queda en la capa de texto: vale el renglon que es su titulo.
+      const ls = (porPagina[e.pagina] ?? []).filter((l) => l.item > desde && l.item <= hasta);
+      // Sin espacios: la capa de texto a veces parte palabras («POU M», «Disp osicions»).
+      const junto = (t: string) => normE(t).replace(/ /g, "");
+      const tE = junto(e.titulo);
+      const nRef = (normE(e.referencia).match(/\d+(?: \d+)*$/) ?? [""])[0].replace(/ /g, "");
+      let l = nRef && tE.length >= 4 ? ls.find((x) => junto(x.texto).startsWith(nRef + tE.slice(0, 20))) : undefined;
+      if (!l && tE.length >= 6) l = ls.find((x) => { const n = junto(x.texto); return n === tE || (tE.length >= 15 && n.startsWith(tE)); });
+      if (l) e.item = l.item;
+    }
   }
   // 13/12 (Jose: «¿hay forma de inferirlo?»). Articulos de la base que siguen sin
   // renglon porque el OCR leyo mal el numero («Art. 3492,-» por 349, «Articu:zwu 64»
@@ -1437,6 +1494,14 @@ function sumarioProbable(arts: Candidato[], pagina: number): boolean {
 // salto iba al principio de la pagina (7.782 de 12.447 capitulos, titulos y secciones
 // del corpus). Ahora se prueba el renglon solo, el renglon con los siguientes y, si
 // el titulo del marcador no es el del texto, el renglon que es justo el rotulo.
+const CLASE_ROTULO: Record<string, string> = { capitulo: "c", capitol: "c", titulo: "t", titol: "t", seccion: "s", seccio: "s", subseccion: "ss", subseccio: "ss", libro: "l", llibre: "l", anexo: "a", annex: "a" };
+function claseYNumero(xE: string): [string, number] | null {
+  const m = xE.match(/^(capitulo|capitol|titulo|titol|seccion|seccio|subseccion|subseccio|libro|llibre|anexo|annex) ([a-z0-9]+)(?: |$)/);
+  if (!m) return null;
+  const n = romano(m[2]) ?? romano(m[2].replace(/a$/, "o")) ?? romano(m[2].replace(/a$/, ""));
+  return n === null ? null : [CLASE_ROTULO[m[1]], n];
+}
+
 function lineaDelTitulo(todas: Linea[], titulo: string, desde = -1, hasta = Infinity): number {
   const lineas = desde < 0 && hasta === Infinity ? todas : todas.filter((l) => l.item >= desde && l.item <= hasta);
   const norm = (t: string) => sinTildes(t.toLowerCase()).replace(/[^a-z0-9]/g, "");
@@ -1473,6 +1538,11 @@ function lineaDelTitulo(todas: Linea[], titulo: string, desde = -1, hasta = Infi
   }
   if (/[a-z]{3}/.test(refE) && refE.length >= 6) {
     i = nsE.findIndex((x) => x === refE || x.startsWith(refE + " "));
+    if (i < 0) {
+      // «Capitulo I» en el marcador y «CAPITULO PRIMERO» en el texto (o al reves).
+      const cl = claseYNumero(refE);
+      if (cl && refE.split(" ").length === 2) i = nsE.findIndex((x) => { const c = claseYNumero(x); return !!c && c[0] === cl[0] && c[1] === cl[1]; });
+    }
     return i >= 0 ? lineas[i].item : -1;
   }
   const k12 = k.slice(0, 12);
