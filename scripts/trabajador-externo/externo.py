@@ -1321,7 +1321,9 @@ def a_pdf(datos: bytes, url: str) -> bytes | None:
     cab = datos[:4096].lstrip().lower()
     ruta = urllib.parse.urlsplit(url).path.lower()
     if cab.startswith(b"pk"):
-        ext = ".odt" if ruta.endswith(".odt") else ".docx"
+        # 14/12: por el contenido, no por el nombre. Las copias del PC guardan el .odt
+        # con nombre .pdf y LibreOffice no lo abria como .docx.
+        ext = ".odt" if (b"opendocument" in cab or ruta.endswith(".odt")) else ".docx"
     elif cab.startswith(b"\xd0\xcf\x11\xe0"):
         ext = ".doc"
     elif cab.startswith(b"{\\rtf"):
@@ -1918,6 +1920,14 @@ def _copiar(c: dict) -> None:
     cuerpo = {"modo": "copia_hecha", "url": url}
     try:
         datos = _bajar_copia(url, robots=not c.get("a_mano"))
+        if not es_pdf(datos):
+            # 14/12 (Jose): un Word u OpenDocument se pasa a PDF antes de entrar, para
+            # que el visor lo abra desde el primer momento. Si aqui no hay LibreOffice
+            # se sube como viene y lo convierte despues el carril de pdfs.
+            convertido = a_pdf(datos, url)
+            if convertido:
+                log("   no es PDF: convertido con LibreOffice")
+                datos = convertido
         req = urllib.request.Request(c["subida"], data=datos, method="PUT",
                                      headers={"Content-Type": "application/pdf", "x-upsert": "true"})
         ultimo = None
