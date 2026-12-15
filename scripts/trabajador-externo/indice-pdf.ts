@@ -111,7 +111,7 @@ const NIVEL_ESTRUCTURA: Record<string, number> = {
 };
 
 const ARTICULO =
-  /^(?:ART[IÍ]CULO|Art[ií]culo|ARTICLE|Article|ARTIGO|Artigo|ARTIKULUA|Artikulua|ART\s?\.|Art\s?\.|Art[ºo°]\.?|ARTº|ART(?=\s+\d)|Art(?=\s+\d))\s*(?:\.\s*(?=\d))?(\d+(?:[.\-]\d+)*|[A-Za-zÁÉÍÓÚáéíóú]+)\s*(?:[ºo°ª]\.?)?\s*(bis|ter|qu[aá]ter|quinquies|sexies)?\b\s*(.*)$/;
+  /^(?:ART[IÍ]CULO|Art[ií]culo|ARTICLE|Article|ARTIGO|Artigo|ARTIKULUA|Artikulua|ART\s?\.|Art\s?\.|Art[ºo°]\.?|ARTº|ART(?=\s+\d)|Art(?=\s+\d))\s*(?:\.\s*(?=\d))?(\d+(?:[.\-]\d+)*|[A-Za-zÁÉÍÓÚáéíóú]+)\s*(?:[ºo°ª]\.?)?\s*(?:(bis|ter|qu[aá]ter|quinquies|sexies)\b)?\s*(.*)$/;
 
 const OTROS =
   /^(Disposici[oó]n\s+(?:adicional|transitoria|derogatoria|final)\b.*|DISPOSICI[OÓ]N\s+(?:ADICIONAL|TRANSITORIA|DEROGATORIA|FINAL)\b.*|DISPOSICIONES\s+(?:ADICIONALES|TRANSITORIAS|DEROGATORIAS|FINALES)\b.*|Disposiciones\s+(?:adicionales|transitorias|derogatorias|finales)\b.*|Disposici[oó]\s+(?:addicional|transit[oò]ria|derogat[oò]ria|final)\b.*|DISPOSICI[OÓ]\s+(?:ADDICIONAL|TRANSIT[OÒ]RIA|DEROGAT[OÒ]RIA|FINAL)\b.*|ANEXO\b.*|ANNEX\b.*|Anexo\s+[IVXLC\d]+\b.*|Annex\s+[IVXLC\d]+\b.*|PRE[AÁ]MBULO\b.*|PRE[AÀ]MBUL\b.*|Pre[aá]mbulo\s*$|Pre[aà]mbul\s*$|EXPOSICI[OÓ]N DE MOTIVOS\b.*|Exposici[oó]n de motivos\s*$)/;
@@ -610,6 +610,10 @@ function indiceSinAvisos(paginas: PaginaPdf[], marcadores: MarcadorPdf[] = [], o
   // 12/12: rotulos repetidos bajo el mismo padre (listas, «Capitulo 6» + «1 Objeto»,
   // la linea del sumario y la del cuerpo, cabeceras sin titulo).
   if (r.modo === "articulado" || r.modo === "apartados") r = { ...r, entradas: limpiarRepetidas(r.entradas) };
+  // 15/12: indice por apartados o por marcadores sin articulos, y la base conoce el
+  // articulado con su pagina (Sevilla, Santander, Benlloch…: 579 normas, 14.000
+  // articulos fuera). Se buscan sus rotulos en el PDF; los que estan, entran.
+  if ((r.modo === "apartados" || r.modo === "marcadores") && ocr.length) r = articuladoDesdeBase(r, ocr, porPagina);
   // Escaneado sin texto: si el OCR de la norma ya saco sus articulos con su pagina,
   // el indice son esos articulos (el salto va a su pagina; dentro de la pagina no se
   // sabe donde, porque el PDF no tiene texto). Solo si lo que saco es un articulado
@@ -993,6 +997,94 @@ export function completarConBase(entradas: EntradaIndice[], base: ArticuloOcr[],
   return res;
 }
 
+
+// 15/12. El indice sale por apartados o por marcadores sin un solo articulo, pero la
+// base (pf_articulo) tiene el articulado de la norma con su pagina. Cada articulo de la
+// base se busca en su pagina (o la de al lado) como encabezado de verdad: renglon que
+// empieza por «Articulo N» y no es del sumario. Si aparecen al menos 5 y al menos el
+// 40 % de los de la base (la base trae tambien citas: «Articulo 260» de otra ley), los
+// que estan en orden entran en el indice, colgando del rotulo de encima. Los que no se
+// ven en el PDF no entran: el aviso del indice ya los cuenta.
+const NUM_BASE = /^(?:art[ií]culo|article|artigo|artikulua|art)\s*\.?\s*(\d+(?:\.\d+)*)\s*[ºª°o]?\s*(bis|ter|qu[aá]ter)?\s*$/i;
+export function articuladoDesdeBase(r: IndicePdf, base: ArticuloOcr[], porPagina: Linea[][]): IndicePdf {
+  if (r.entradas.filter((e) => NUM_COMPLETO.test(e.referencia.trim())).length >= 3) return r;
+  const n = porPagina.length;
+  const paginasDe = new Map<string, number[]>();
+  for (const a of base) {
+    const m = (a.referencia ?? "").trim().match(NUM_BASE);
+    if (!m) continue;
+    const k = `${m[1]}${m[2] ? " " + m[2].toLowerCase() : ""}`;
+    const pb = a.pagina_ini !== null && a.pagina_ini >= 1 && a.pagina_ini <= n ? a.pagina_ini - 1 : -1;
+    if (!paginasDe.has(k)) paginasDe.set(k, []);
+    if (pb >= 0) paginasDe.get(k)!.push(pb);
+  }
+  if (paginasDe.size < 5) return r;
+  // Rotulos de articulo del PDF, una pasada. El rotulo puede venir partido:
+  // «ARTICULO» en un renglon y «12.- Objeto» en el siguiente; vale la union.
+  const rotulos = new Map<string, Linea[]>();
+  for (const ls of porPagina) {
+    for (let i = 0; i < ls.length; i++) {
+      const l = ls[i];
+      const t = /^\W*(?:art[ií]culo|article|artigo|art\.?)\s*$/i.test(l.texto) && ls[i + 1] ? { ...l, texto: `${l.texto} ${ls[i + 1].texto}` } : l;
+      if (SUMARIO.test(t.texto) || PUNTOS_GUIA.test(t.texto)) continue;
+      const c = candidato(t);
+      if (c?.tipo !== "articulo") continue;
+      const m = c.referencia.match(NUM_BASE);
+      if (!m) continue;
+      const k = `${m[1]}${m[2] ? " " + m[2].toLowerCase() : ""}`;
+      if (!rotulos.has(k)) rotulos.set(k, []);
+      rotulos.get(k)!.push(t);
+    }
+  }
+  type Hallado = { e: EntradaIndice; nums: number[] };
+  const halladas: Hallado[] = [];
+  const usadas = new Set<string>();
+  for (const [k, pags] of paginasDe) {
+    const [num, suf] = k.split(" ");
+    const lista = rotulos.get(k) ?? [];
+    const libre = (l: Linea) => !usadas.has(`${l.pagina}-${l.item}`);
+    let linea: Linea | undefined;
+    for (const pb of pags) {
+      linea = lista.find((l) => libre(l) && Math.abs(l.pagina - pb) <= 1);
+      if (linea) break;
+    }
+    // La pagina de la base puede ser la del sumario: vale el rotulo de otra pagina
+    // (el orden de la numeracion, abajo, quita lo que no cuadre).
+    if (!linea) linea = lista.find(libre);
+    if (!linea) continue;
+    usadas.add(`${linea.pagina}-${linea.item}`);
+    const c = candidato(linea) as Candidato;
+    halladas.push({
+      nums: [...num.split(".").map(Number), -1, Math.max(0, SUFIJOS.indexOf(suf ?? ""))],
+      e: { clave: `b${linea.pagina}-${linea.item}`, referencia: c.referencia, titulo: c.titulo, nivel: 2, estructural: false, pagina: linea.pagina, item: linea.item },
+    });
+  }
+  if (halladas.length < 5 || halladas.length < paginasDe.size * 0.4) return r;
+  // En el orden del documento, la numeracion tiene que ir creciendo: fuera los sueltos.
+  halladas.sort((a, b) => a.e.pagina - b.e.pagina || a.e.item - b.e.item);
+  const colas: number[][] = [], idxCola: number[] = [], previo: number[] = new Array(halladas.length).fill(-1);
+  halladas.forEach((h, i) => {
+    let lo = 0, hi = colas.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (menorIgual(colas[mid], h.nums)) lo = mid + 1; else hi = mid; }
+    colas[lo] = h.nums; idxCola[lo] = i; previo[i] = lo > 0 ? idxCola[lo - 1] : -1;
+  });
+  const enOrden: EntradaIndice[] = [];
+  for (let k = colas.length ? idxCola[colas.length - 1] : -1; k >= 0; k = previo[k]) enOrden.unshift(halladas[k].e);
+  if (enOrden.length < 5) return r;
+  // Cada articulo cuelga del rotulo que tiene encima; el apartado que cae en el mismo
+  // renglon que un articulo es ese articulo leido como apartado y se quita.
+  const sitio = new Set(enOrden.map((e) => `${e.pagina}-${e.item}`));
+  const res = r.entradas.filter((e) => !sitio.has(`${e.pagina}-${e.item}`));
+  for (const a of enOrden) {
+    let pos = res.findIndex((e) => e.pagina > a.pagina || (e.pagina === a.pagina && e.item > a.item));
+    if (pos < 0) pos = res.length;
+    let padre = -1;
+    for (let i = pos - 1; i >= 0; i--) if (!NUM_COMPLETO.test(res[i].referencia.trim())) { padre = i; break; }
+    a.nivel = padre >= 0 ? Math.min(res[padre].nivel + 1, 4) : 0;
+    res.splice(pos, 0, a);
+  }
+  return { ...r, modo: r.modo === "apartados" ? "articulado" : r.modo, entradas: res };
+}
 
 // 12/12 (Jose: «que no pase más»). En el corpus habia 1.360 indices con el mismo
 // rotulo dos o mas veces bajo el mismo padre. Cuatro causas, cuatro reglas:
